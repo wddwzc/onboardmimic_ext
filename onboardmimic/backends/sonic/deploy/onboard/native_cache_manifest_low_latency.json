@@ -1,0 +1,16 @@
+[
+  {
+    "model": "policy/low_latency/model_encoder.onnx",
+    "gpu": "Orin",
+    "precision": "FP32",
+    "cache": "../policy/low_latency/encoder_model_encoder.trt",
+    "cache_key": "6f94ce2cd8d01593c5e11d052596d983ccf12f5214e4e19639f8a0b6b6fa47b4"
+  },
+  {
+    "model": "policy/low_latency/model_decoder.onnx",
+    "gpu": "Orin",
+    "precision": "FP32",
+    "cache": "../policy/low_latency/policy_model_decoder.trt",
+    "cache_key": "0ca6d99266e24d4e66ea0794bb8e5259b56b4e7ab92f0d52ed2f20b41201923f"
+  }
+]

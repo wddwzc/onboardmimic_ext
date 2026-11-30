@@ -249,6 +249,19 @@ class ZMQManager : public InputInterface {
             }
           }
 
+          // Optional infer levels do not change PLANNER / STREAMED_MOTION.
+          if (latest_command_.has_infer) {
+            infer_requested_.store(latest_command_.infer, std::memory_order_release);
+          }
+          if (latest_command_.has_infer_execute) {
+            infer_execute_requested_.store(
+                latest_command_.infer_execute, std::memory_order_release);
+          }
+          if (latest_command_.has_infer_freeze) {
+            infer_freeze_requested_.store(
+                latest_command_.infer_freeze, std::memory_order_release);
+          }
+
           // Handle mode switching
           ManagedMode new_mode = latest_command_.planner ? ManagedMode::PLANNER : ManagedMode::STREAMED_MOTION;
           requires_planner_for_control_start_.store(
@@ -419,6 +432,18 @@ class ZMQManager : public InputInterface {
     bool RequiresPlannerForControlStart() const override {
       return requires_planner_for_control_start_.load(
           std::memory_order_acquire);
+    }
+
+    bool InferRequested() const override {
+      return infer_requested_.load(std::memory_order_acquire);
+    }
+
+    bool InferExecuteRequested() const override {
+      return infer_execute_requested_.load(std::memory_order_acquire);
+    }
+
+    bool InferFreezeRequested() const override {
+      return infer_freeze_requested_.load(std::memory_order_acquire);
     }
 
     std::pair<bool, std::array<double, 9>> GetVR3PointPosition() const override {
@@ -695,6 +720,7 @@ class ZMQManager : public InputInterface {
       
       int start_idx = -1, stop_idx = -1, planner_idx = -1;
       int reset_stream_protocol_idx = -1;
+      int infer_idx = -1, infer_execute_idx = -1, infer_freeze_idx = -1;
       for (size_t i = 0; i < hdr.fields.size(); ++i) {
         if (hdr.fields[i].name == "start") start_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "stop") stop_idx = static_cast<int>(i);
@@ -702,6 +728,9 @@ class ZMQManager : public InputInterface {
         else if (hdr.fields[i].name == "reset_stream_protocol") {
           reset_stream_protocol_idx = static_cast<int>(i);
         }
+        else if (hdr.fields[i].name == "infer") infer_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "infer_execute") infer_execute_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "infer_freeze") infer_freeze_idx = static_cast<int>(i);
       }
       
       if (start_idx < 0 || stop_idx < 0 || planner_idx < 0) {
@@ -786,6 +815,29 @@ class ZMQManager : public InputInterface {
           }
         }
       }
+
+      auto decode_level = [&](int index, bool& present, bool& value) {
+        if (index < 0) return;
+        const auto& level_buf = bufs[index];
+        const auto& level_field = hdr.fields[index];
+        if (level_field.dtype == "bool" || level_field.dtype == "u8") {
+          uint8_t raw = 0;
+          if (level_buf.size < sizeof(uint8_t)) return;
+          std::memcpy(&raw, level_buf.data, sizeof(uint8_t));
+          present = true;
+          value = raw != 0;
+        } else if (level_field.dtype == "i32") {
+          int32_t raw = 0;
+          if (level_buf.size < sizeof(int32_t)) return;
+          std::memcpy(&raw, level_buf.data, sizeof(int32_t));
+          if (needs_swap) raw = byte_swap(raw);
+          present = true;
+          value = raw != 0;
+        }
+      };
+      decode_level(infer_idx, cmd.has_infer, cmd.infer);
+      decode_level(infer_execute_idx, cmd.has_infer_execute, cmd.infer_execute);
+      decode_level(infer_freeze_idx, cmd.has_infer_freeze, cmd.infer_freeze);
       
       // Update buffer with OR logic to accumulate start/stop signals
       std::lock_guard<std::mutex> lock(command_mutex_);
@@ -795,6 +847,9 @@ class ZMQManager : public InputInterface {
         latest_command_.start = false;
         latest_command_.stop = false;
         latest_command_.reset_stream_protocol = false;
+        latest_command_.has_infer = false;
+        latest_command_.has_infer_execute = false;
+        latest_command_.has_infer_freeze = false;
       }
       
       // Accumulate start/stop with OR logic
@@ -803,6 +858,18 @@ class ZMQManager : public InputInterface {
       latest_command_.reset_stream_protocol =
           latest_command_.reset_stream_protocol || cmd.reset_stream_protocol;
       latest_command_.planner = cmd.planner;  // Overwrite (mode should be latest)
+      if (cmd.has_infer) {
+        latest_command_.has_infer = true;
+        latest_command_.infer = cmd.infer;
+      }
+      if (cmd.has_infer_execute) {
+        latest_command_.has_infer_execute = true;
+        latest_command_.infer_execute = cmd.infer_execute;
+      }
+      if (cmd.has_infer_freeze) {
+        latest_command_.has_infer_freeze = true;
+        latest_command_.infer_freeze = cmd.infer_freeze;
+      }
       latest_command_.valid = true;
       
       if constexpr (DEBUG_LOGGING) {
@@ -1282,6 +1349,9 @@ class ZMQManager : public InputInterface {
     // ------------------------------------------------------------------
     ManagedMode active_mode_;           ///< Current operational mode (PLANNER or STREAMED_MOTION).
     std::atomic<bool> requires_planner_for_control_start_{true};
+    std::atomic<bool> infer_requested_{false};
+    std::atomic<bool> infer_execute_requested_{false};
+    std::atomic<bool> infer_freeze_requested_{false};
     
     std::mutex command_mutex_;          ///< Guards access to latest_command_.
     CommandMessage latest_command_;     ///< Most recent (or accumulated) command message.

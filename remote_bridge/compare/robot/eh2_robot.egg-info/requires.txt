@@ -1,0 +1,10 @@
+numpy<2,>=1.24
+msgpack<2,>=0.6.2
+
+[bridge]
+pyzmq<28,>=18
+PyYAML<7,>=5.3
+
+[camera]
+pyrealsense2<2.57,>=2.54
+opencv-python<4.12,>=4.8

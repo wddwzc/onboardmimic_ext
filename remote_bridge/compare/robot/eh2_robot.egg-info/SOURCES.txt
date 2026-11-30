@@ -1,0 +1,11 @@
+pyproject.toml
+./__init__.py
+./bridge.py
+./realsense.py
+./wire.py
+eh2_robot.egg-info/PKG-INFO
+eh2_robot.egg-info/SOURCES.txt
+eh2_robot.egg-info/dependency_links.txt
+eh2_robot.egg-info/entry_points.txt
+eh2_robot.egg-info/requires.txt
+eh2_robot.egg-info/top_level.txt

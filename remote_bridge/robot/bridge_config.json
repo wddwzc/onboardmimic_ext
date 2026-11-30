@@ -1,0 +1,23 @@
+{
+  "network": {
+    "pc_interface": "eno1",
+    "pc_ip": "192.168.121.100",
+    "robot_interface": "wlan0",
+    "robot_ip": "192.168.121.102",
+    "robot_user": "unitree",
+    "robot_dir": "/home/unitree/Projects/OnboardMimic/remote_bridge"
+  },
+  "bridge": {
+    "enabled": true,
+    "state_port": 5560,
+    "cmd_port": 5561,
+    "udp_port": 5562,
+    "enable_wuji": true,
+    "wuji_cmd_port": 5573
+  },
+  "camera": {
+    "enabled": true,
+    "port": 5555,
+    "udp_port": 5556
+  }
+}

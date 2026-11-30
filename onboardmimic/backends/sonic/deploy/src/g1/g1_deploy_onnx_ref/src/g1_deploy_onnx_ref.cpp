@@ -112,6 +112,8 @@
 #include "../include/input_interface/interface_manager.hpp"
 #include "../include/input_interface/gamepad_manager.hpp"
 #include "../include/input_interface/zmq_manager.hpp"
+#include "../include/input_interface/zmq_token_subscriber.hpp"
+#include "../include/token_transition_smoother.hpp"
 
 // Output interface and output handlers
 #include "../include/output_interface/output_interface.hpp"
@@ -1027,6 +1029,28 @@ class G1Deploy {
     std::array<float, G1_NUM_MOTOR> held_targets_before_control_{};
     bool validate_first_policy_command_ = false;
     std::size_t startup_blend_ticks_remaining_ = 0;
+    std::unique_ptr<ZmqTokenSubscriber> token_subscriber_;
+    bool infer_mode_active_ = false;
+    bool infer_executing_ = false;
+    bool infer_frozen_ = false;
+    bool infer_settled_ = false;
+    bool infer_execute_suppress_ = false;
+    bool infer_validate_first_command_ = false;
+    bool infer_continuity_rejected_ = false;
+    double token_hz_ = 0.0;
+    std::array<float, G1_NUM_MOTOR> infer_hold_targets_{};
+    std::string infer_stop_reason_;
+    int infer_reject_motor_ = -1;
+    double infer_reject_delta_ = 0.0;
+    double infer_reject_held_ = 0.0;
+    double infer_reject_target_ = 0.0;
+
+    static constexpr int kTokenPhasePlanner = 1;  // encoder / planner stand
+    static constexpr int kTokenPhaseStream = 2;   // decoder on streamed token
+    static constexpr int kTokenPhaseFrozen = 3;   // decoder on last injected token
+    TokenTransitionSmoother token_smoother_{TokenTransitionSmoother::Mode::kSharedProgress};
+    std::vector<double> decoder_token_;    // token fed to the decoder this tick
+    std::vector<double> committed_token_;  // token behind the last committed motor command
     
     // =========================================================================
     // Logging / recording streams
@@ -2394,11 +2418,27 @@ class G1Deploy {
     //      GatherInputInterfaceData() from ZMQ / ROS2.
     // =========================================================================
 
+    /// Token source driving the motors this tick. 0 outside CONTROL.
+    int CurrentTokenPhase() const {
+      if (program_state_ != ProgramState::CONTROL) return 0;
+      if (infer_executing_ && infer_frozen_) return kTokenPhaseFrozen;
+      if (infer_executing_) return kTokenPhaseStream;
+      return kTokenPhasePlanner;
+    }
+
+    /// Copy the raw token_state_data_ into the decoder input, smoothed across
+    /// token source changes. token_state_data_ itself stays raw.
+    void WriteDecoderToken(std::vector<double>& target_buffer, size_t offset) {
+      decoder_token_ = token_state_data_;
+      token_smoother_.Apply(decoder_token_, CurrentTokenPhase(), committed_token_, control_dt_);
+      std::copy(decoder_token_.begin(), decoder_token_.end(), target_buffer.begin() + offset);
+    }
+
     /// Populate the token_state observation (either from local encoder or external data).
     bool GatherTokenState(std::vector<double>& target_buffer, size_t offset) {
       if (!is_using_encoder_) {
         // No encoder configured; use token_state_data_ (can be set externally via ROS2/ZMQ)
-        std::copy(token_state_data_.begin(), token_state_data_.end(), target_buffer.begin() + offset);
+        WriteDecoderToken(target_buffer, offset);
         return true;
       }
 
@@ -2431,10 +2471,9 @@ class G1Deploy {
       }
       
       for (size_t i = 0; i < token_dim; ++i) {
-        const double v = static_cast<double>(token_buffer[i]);
-        token_state_data_[i] = v;
-        target_buffer[offset + i] = v;
+        token_state_data_[i] = static_cast<double>(token_buffer[i]);
       }
+      WriteDecoderToken(target_buffer, offset);
       return true;
     }
 
@@ -2491,6 +2530,7 @@ class G1Deploy {
               {"motion_joint_positions_lowerbody_10frame_step1", 120, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, lower_body_joint_mujoco_order_in_isaaclab_index); }},
               {"motion_joint_velocities_lowerbody_10frame_step1", 120, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1, lower_body_joint_mujoco_order_in_isaaclab_index); }},
               {"motion_joint_positions_wrists_10frame_step1", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
+              {"motion_joint_positions_wrists_4frame_step1", 24, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 4, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
               {"motion_joint_positions_wrists_2frame_step1", 12, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 2, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
               {"motion_joint_velocities_wrists_10frame_step1", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
               {"motion_joint_positions_5frame_step5", 145, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 5, 5); }},
@@ -2501,6 +2541,7 @@ class G1Deploy {
               {"smpl_joints_10frame_step5", 720, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplJointsMultiFrame(buf, offset, 10, 5); }},  // 24*3*10
               {"smpl_joints_10frame_step1", 720, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplJointsMultiFrame(buf, offset, 10, 1); }},  // 24*3*10
               {"smpl_joints_lower_10frame_step1", 270, [this](std::vector<double>& buf, size_t offset) {return GatherMotionSmplJointsMultiFrame(buf, offset, 10, 1, {0,1,2,4,5,7,8,10,11}); }},  // 9*3*10 lower body joints
+              {"smpl_joints_4frame_step1", 288, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplJointsMultiFrame(buf, offset, 4, 1); }},  // 24*3*4
               {"smpl_joints_2frame_step1", 144, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplJointsMultiFrame(buf, offset, 2, 1); }},  // 24*3*10
               {"smpl_pose", 63, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplPosesMultiFrame(buf, offset, 1, 1); }},  // 21*3
               {"smpl_pose_5frame_step5", 315, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplPosesMultiFrame(buf, offset, 5, 5); }},  // 21*3*5
@@ -2509,6 +2550,7 @@ class G1Deploy {
               {"smpl_elbow_wrist_poses_10frame_step1", 120, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplPosesMultiFrame(buf, offset, 10, 1, {17, 18, 19, 20}); }},  // 4*3*10
               {"smpl_root_z_10frame_step1", 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionRootZPositionMultiFrame(buf, offset, 10, 1); }},
               {"smpl_anchor_orientation_10frame_step1", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 10, 1); }},
+              {"smpl_anchor_orientation_4frame_step1", 24, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 4, 1); }},
               {"smpl_anchor_orientation_2frame_step1", 12, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 2, 1); }},
               // SMPL heading-only variants (mode=1, matches Python smpl_root_ori_heading_multi_future)
               {"smpl_anchor_orientation_heading_10frame_step1", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 10, 1, 1); }},
@@ -2967,7 +3009,8 @@ class G1Deploy {
           lower_body_impact_damper::kDefaultExtraKdNmPerRadS,
       std::size_t lower_body_impact_damper_hold_ticks =
           lower_body_impact_damper::kDefaultHoldTicks,
-      bool lower_body_impact_damper_all_monitored = false)
+      bool lower_body_impact_damper_all_monitored = false,
+      int zmq_token_port = 5597)
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -3800,6 +3843,10 @@ class G1Deploy {
         std::cout << "Total output interfaces initialized: " << output_interfaces_.size() << std::endl;
       }
 
+      token_subscriber_ = std::make_unique<ZmqTokenSubscriber>(
+          "127.0.0.1", zmq_token_port);
+      token_subscriber_->Start();
+
       // create threads
       input_thread_ptr_ = CreateRecurrentThreadEx("Input", UT_CPU_ID_NONE, input_dt_ * 1e6, &G1Deploy::Input, this);
       command_writer_ptr_ = CreateRecurrentThreadEx("command_writer", UT_CPU_ID_NONE, publish_dt_ * 1e6,
@@ -4537,7 +4584,7 @@ class G1Deploy {
               }
             }
             
-          } else { 
+          } else if (!infer_executing_) {
             // if encoder mode is not -1, we need to turn on the encoder
             std::cout << "No encoder is used and not using external tokens" << std::endl;
             std::cout << "Turning on the encoder now" << std::endl;
@@ -4606,6 +4653,33 @@ class G1Deploy {
         }
       }
       ApplyWaistAxisLocks(motor_command_tmp);
+
+      if (infer_validate_first_command_) {
+        const auto continuity =
+            control_start_safety::CheckFirstCommandContinuity(
+                infer_hold_targets_,
+                motor_command_tmp.q_target);
+        infer_validate_first_command_ = false;
+        if (!continuity.valid) {
+          infer_continuity_rejected_ = true;
+          infer_stop_reason_ = "continuity";
+          infer_reject_motor_ = static_cast<int>(continuity.motor_index);
+          infer_reject_delta_ = continuity.delta_rad;
+          if (continuity.motor_index < G1_NUM_MOTOR) {
+            infer_reject_held_ = infer_hold_targets_[continuity.motor_index];
+            infer_reject_target_ = motor_command_tmp.q_target[continuity.motor_index];
+          }
+          std::cerr
+              << "[Infer] first decoder command exceeded the stand continuity gate: "
+              << "motor=" << continuity.motor_index
+              << " delta=" << continuity.delta_rad
+              << " rad (limit "
+              << control_start_safety::kMaxFirstCommandDeltaRad
+              << " rad). Staying on planner."
+              << std::endl;
+          return false;
+        }
+      }
 
       if (validate_first_policy_command_) {
         const auto continuity =
@@ -4698,6 +4772,7 @@ class G1Deploy {
       }
 
       motor_command_buffer_.SetData(motor_command_tmp);
+      committed_token_ = decoder_token_;
       return true;
     }
 
@@ -5478,6 +5553,178 @@ class G1Deploy {
       return true;
     }
 
+    /// Hand control back to the local encoder (planner) token, blending from
+    /// the command currently being sent. A static PD stand with policy gains
+    /// cannot carry the robot's weight, so infer never holds without a policy.
+    void BeginPlannerHold() {
+      const auto held = motor_command_buffer_.GetDataWithTime().data;
+      if (held) {
+        held_targets_before_control_ = held->q_target;
+        startup_blend_ticks_remaining_ = control_start_safety::kStartupBlendTicks;
+      } else {
+        startup_blend_ticks_remaining_ = 0;
+      }
+      if (initial_encoder_mode_ >= 0) is_using_encoder_ = true;
+      infer_settled_ = false;
+      infer_frozen_ = false;
+    }
+
+    /// Hand the motors to the decoder, blending from the command currently
+    /// being sent and validating the first decoder command against it.
+    void BeginDecoderBlend() {
+      const auto held = motor_command_buffer_.GetDataWithTime().data;
+      if (held) {
+        infer_hold_targets_ = held->q_target;
+      } else {
+        for (int i = 0; i < G1_NUM_MOTOR; ++i) {
+          infer_hold_targets_[i] = static_cast<float>(default_angles[i]);
+        }
+      }
+      held_targets_before_control_ = infer_hold_targets_;
+      startup_blend_ticks_remaining_ = control_start_safety::kStartupBlendTicks;
+      infer_validate_first_command_ = true;
+    }
+
+    void SetInferStop(const std::string& reason) {
+      infer_stop_reason_ = reason;
+      infer_reject_motor_ = -1;
+      infer_reject_delta_ = 0.0;
+      infer_reject_held_ = 0.0;
+      infer_reject_target_ = 0.0;
+    }
+
+    void AnnotateInfer() {
+      if (!state_logger_) return;
+      state_logger_->AnnotateInferStatus(
+          infer_mode_active_, infer_executing_, infer_frozen_, infer_settled_, token_hz_);
+      state_logger_->AnnotateInferStop(
+          infer_stop_reason_, infer_reject_motor_, infer_reject_delta_,
+          infer_reject_held_, infer_reject_target_);
+    }
+
+    void RefreshInferLevels() {
+      token_hz_ = token_subscriber_ ? token_subscriber_->RateHz() : 0.0;
+      const bool requested = input_interface_ && input_interface_->InferRequested();
+      const bool execute = input_interface_ && input_interface_->InferExecuteRequested();
+      const bool freeze = input_interface_ && input_interface_->InferFreezeRequested();
+
+      if (!requested) {
+        if (infer_mode_active_) {
+          const auto held = motor_command_buffer_.GetDataWithTime().data;
+          if (held) held_targets_before_control_ = held->q_target;
+          startup_blend_ticks_remaining_ = control_start_safety::kStartupBlendTicks;
+          infer_mode_active_ = false;
+          infer_executing_ = false;
+          infer_frozen_ = false;
+          infer_settled_ = false;
+          infer_execute_suppress_ = false;
+          infer_validate_first_command_ = false;
+          std::cout << "[Infer] returned to planner" << std::endl;
+        }
+        return;
+      }
+
+      if (!infer_mode_active_) {
+        infer_mode_active_ = true;
+        infer_executing_ = false;
+        SetInferStop("");
+        std::cout << "[Infer] armed; planner keeps balancing until execution" << std::endl;
+      }
+      if (!infer_executing_) {
+        infer_settled_ = startup_blend_ticks_remaining_ == 0;
+      }
+
+      if (!execute) {
+        if (infer_executing_) {
+          BeginPlannerHold();
+          std::cout << "[Infer] reset: back to planner stand" << std::endl;
+        }
+        infer_executing_ = false;
+        infer_frozen_ = false;
+        infer_execute_suppress_ = false;
+        infer_validate_first_command_ = false;
+        SetInferStop("");
+        return;
+      }
+
+      if (infer_execute_suppress_) {
+        infer_executing_ = false;
+        return;
+      }
+
+      if (!infer_executing_) {
+        if (!freeze && token_hz_ + 1e-9 >= ZmqTokenSubscriber::kMinExecuteHz && infer_settled_) {
+          BeginDecoderBlend();
+          infer_executing_ = true;
+          SetInferStop("");
+          std::cout << "[Infer] decoder execution started" << std::endl;
+        }
+        return;
+      }
+
+      // Frozen: the decoder keeps balancing on the last injected token, so a
+      // stalled token stream must not drop the robot back to the planner.
+      if (freeze) {
+        if (!infer_frozen_) {
+          infer_frozen_ = true;
+          std::cout << "[Infer] frozen on last token" << std::endl;
+        }
+        return;
+      }
+      if (infer_frozen_) {
+        if (token_hz_ + 1e-9 < ZmqTokenSubscriber::kMinExecuteHz) return;
+        BeginDecoderBlend();
+        infer_frozen_ = false;
+        SetInferStop("");
+        std::cout << "[Infer] resumed from frozen token" << std::endl;
+        return;
+      }
+
+      if (token_hz_ + 1e-9 < ZmqTokenSubscriber::kMinExecuteHz) {
+        infer_execute_suppress_ = true;
+        infer_executing_ = false;
+        infer_validate_first_command_ = false;
+        BeginPlannerHold();
+        SetInferStop("token_rate");
+        std::cout << "[Infer] token rate " << token_hz_
+                  << " Hz; back to planner" << std::endl;
+      }
+    }
+
+    void PublishCurrentOutputs() {
+      std::shared_ptr<const MotionSequence> motion;
+      int frame = 0;
+      {
+        std::lock_guard<std::mutex> lock(current_motion_mutex_);
+        motion = current_motion_;
+        frame = current_frame_;
+      }
+      for (auto& output_interface : output_interfaces_) {
+        if (!output_interface) continue;
+        output_interface->publish(
+            vr_3point_position_buffer_, vr_3point_orientation_buffer_,
+            vr_3point_compliance_buffer_, left_hand_joint_buffer_,
+            right_hand_joint_buffer_, init_ref_data_root_rot_array_,
+            heading_state_buffer_, motion, frame, last_action);
+      }
+    }
+
+    bool InjectInferToken() {
+      if (token_hz_ + 1e-9 < ZmqTokenSubscriber::kMinExecuteHz) return false;
+      std::array<double, ZmqTokenSubscriber::kTokenDim> token{};
+      if (!token_subscriber_ || !token_subscriber_->CopyLatest(token)) return false;
+      if (token_state_data_.size() != token.size()) {
+        std::cerr << "[Infer] token dimension " << token_state_data_.size()
+                  << " does not match 64" << std::endl;
+        return false;
+      }
+      std::copy(token.begin(), token.end(), token_state_data_.begin());
+      is_using_encoder_ = false;
+      first_token_received_ = true;
+      last_token_time_ = std::chrono::steady_clock::now();
+      return true;
+    }
+
     /**
      * @brief Control thread body (50 Hz) — the main real-time control loop.
      *
@@ -5557,6 +5804,8 @@ class G1Deploy {
             break;
           }
 
+          RefreshInferLevels();
+
           // NEW: Get data with timestamps for loop timing analysis
           auto obs_start_time = std::chrono::steady_clock::now();
           // Increment independent logging counter every control iteration
@@ -5614,6 +5863,15 @@ class G1Deploy {
             return;
           }
 
+          if (infer_executing_ && !infer_frozen_ && !InjectInferToken()) {
+            infer_execute_suppress_ = true;
+            infer_executing_ = false;
+            infer_validate_first_command_ = false;
+            BeginPlannerHold();
+            SetInferStop("token_unavailable");
+            std::cout << "[Infer] token unavailable; back to planner" << std::endl;
+          }
+
           
           // Lock mutex for observation gathering and output sending to ensure consistency
           // This ensures all observations use the same snapshot of current_motion_ and current_frame_
@@ -5649,14 +5907,30 @@ class G1Deploy {
           // This must be called after GatherObservations() which populates token_state_data_
           if (state_logger_) {
             std::string motion_name = current_motion_copy ? current_motion_copy->name : "";
-            if (!state_logger_->LogPostState(std::span(token_state_data_), current_encoder_mode_copy, motion_name, current_play_copy)) {
+            auto& logged_token = decoder_token_.empty() ? token_state_data_ : decoder_token_;
+            if (!state_logger_->LogPostState(std::span(logged_token), current_encoder_mode_copy, motion_name, current_play_copy)) {
               std::cerr << "[WARNING] Failed to log token state to state logger" << std::endl;
             }
           }
+          AnnotateInfer();
 
           auto obs_end_time = std::chrono::steady_clock::now();
 
           if (!CreatePolicyCommand()) {
+            if (infer_continuity_rejected_) {
+              infer_continuity_rejected_ = false;
+              infer_execute_suppress_ = true;
+              infer_executing_ = false;
+              BeginPlannerHold();
+              // The rejected decoder output already overwrote last_action;
+              // the next planner observation must see the command still sent.
+              if (const auto held = motor_command_buffer_.GetDataWithTime().data) {
+                UpdateLastActionFromMotorCommand(*held);
+              }
+              AnnotateInfer();
+              PublishCurrentOutputs();
+              break;
+            }
             std::cout << "✗ Error: Failed to create policy command in the middle of the control loop!" << std::endl;
             std::cout << "Stopping control system." << std::endl;
             operator_state.stop = true;
@@ -5891,6 +6165,7 @@ int main(int argc, char const* argv[]) {
     std::cout << "  --policy-precision <16|32>: specify precision to run the policy model at (default: 32)" << std::endl;
     std::cout << "  --zmq-host <host>: ZMQ server host (default: localhost)" << std::endl;
     std::cout << "  --zmq-port <port>: ZMQ server port (default: 5556)" << std::endl;
+    std::cout << "  --zmq-token-port <port>: inference token SUB port (default: 5597)" << std::endl;
     std::cout << "  --zmq-topic <topic>: ZMQ topic/prefix (default: pose)" << std::endl;
     std::cout << "  --zmq-conflate: enable ZMQ CONFLATE (default: disabled)" << std::endl;
     std::cout << "  --zmq-verbose: enable ZMQ subscriber verbose logs" << std::endl;
@@ -5967,6 +6242,7 @@ int main(int argc, char const* argv[]) {
   bool enableCsvLogs = false;
   std::string zmq_host = "localhost";
   int zmq_port = 5556;
+  int zmq_token_port = 5597;
   std::string zmq_topic = "pose";
   bool zmq_conflate = false;  // default off; enable with --zmq-conflate
   bool zmq_verbose = false;
@@ -6588,6 +6864,8 @@ int main(int argc, char const* argv[]) {
       if (i + 1 < argc) { zmq_host = argv[i + 1]; i++; }
     } else if (std::string(argv[i]) == "--zmq-port") {
       if (i + 1 < argc) { zmq_port = std::stoi(argv[i + 1]); i++; }
+    } else if (std::string(argv[i]) == "--zmq-token-port") {
+      if (i + 1 < argc) { zmq_token_port = std::stoi(argv[i + 1]); i++; }
     } else if (std::string(argv[i]) == "--zmq-topic") {
       if (i + 1 < argc) { zmq_topic = argv[i + 1]; i++; }
     } else if (std::string(argv[i]) == "--zmq-conflate") {
@@ -6954,7 +7232,8 @@ int main(int argc, char const* argv[]) {
     lowerBodyImpactDamperEnabled,
     lowerBodyImpactDamperExtraKd,
     static_cast<std::size_t>((lowerBodyImpactDamperHoldMs + 19) / 20),
-    lowerBodyImpactDamperAllMonitored
+    lowerBodyImpactDamperAllMonitored,
+    zmq_token_port
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
   

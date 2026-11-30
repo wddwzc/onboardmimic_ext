@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "architecture": "aarch64",
+  "source_commit": "7ec65daba29a7110c3278b6030667ae6463bee7b",
+  "method": "GCC 10.5 AArch64 cross-build from committed source with JetPack 5 target sysroot; isolated QEMU probes, no robot I/O",
+  "compiler": "aarch64-linux-gnu-g++-10 10.5.0",
+  "built_at_utc": "2026-11-09T09:41:16.355108+00:00",
+  "sysroot": {
+    "ubuntu": "20.04",
+    "l4t": "35.3.1",
+    "cuda": "11.4",
+    "tensorrt": "8.5.2"
+  },
+  "startup_probe": {
+    "source_sha256": "9bc62a74513669175a64af24f1bc4f850fa942bed5a96b37f184f4536df8acb6",
+    "binary_sha256": "750a8ac777d2c615618eb70bb8e4e66e710900b0821d5673cae8450c0c19dfa2",
+    "log_sha256": "afac75efbb136e6cfc06f26a5c11b72ed2c0a2393a2550539e63120b2aea3205",
+    "target_crt_sha256": {
+      "Scrt1.o": "675ad19366cdfa1a9fed8e499d44a10608d886ac4c9610f9b7558319627e33fd",
+      "crt1.o": "a775d1896132626f08218d4c6b49029a5860316fa0bba23f0b782b46aa9b5874",
+      "crti.o": "5e999dd076731ecfd30d1cc572e64c81343d3a878a90af4652cc4f649a56c797",
+      "crtn.o": "4d3f1d1f9707d07815dbf691d6b0a16d2567dce2d95c1e841fe0a6f34b437ad2"
+    }
+  },
+  "validation": {
+    "compilation": "passed",
+    "cxx_static_initialization": "passed",
+    "target_sysroot_dynamic_loading": "passed",
+    "physical_motion": "not run",
+    "arm_core_watchdog": "passed under QEMU",
+    "arm_writer_authority": "passed under QEMU"
+  },
+  "source_hashes": {
+    "CMakeLists.txt": "8c7dc3903673dfcff1e585887b8d231d91b5f0874f980cdc9427c3e0862a7db6",
+    "authority.hpp": "bae61afcf6da77a557685210f1a17cf6976ee5d908a64ad52c4369c985207940",
+    "authority_test.cpp": "8369189032a74cfb3d350ba66d4a8441c283d6801a78094d38bee6ad36496d3b",
+    "build.sh": "e4057def61d901a290200f5b17042d0048af85cbda152891ad4fc549a1e42f27",
+    "compat_owner_lock.hpp": "7f743960e984ba30a339ab5b76516096faaef5b8904725adc9a1355c8972915a",
+    "core.hpp": "b6bf497929881e6adb038bc3510d8eff050bf467b8449a7dc4c1e1c6cc95e14f",
+    "core_test.cpp": "b9f3828b8c98e43c08e2b72e0634f914c0d7ef45d8c1c0d840459bd7eb8207d8",
+    "owner_lock.hpp": "cb918cdc4e4ec9fdfa5f989097d50ccdd4c9cc53fd815013c7015488abe74ad9",
+    "sonic_command_bridge.cpp": "18e40e23bd77cd2012d2b5d15ded5b8b9db47835d52a7fa53c0441d3e5ce7fe3",
+    "sonic_state_reader.cpp": "84318f6ea6d2fa5af44eff93e3a896e1eb972813435abdc41eb4f0deaf4d2bae",
+    "support.hpp": "fb781d78ee7576a45b82c1424ae174c3ff222908c18dbbddc3ab3560f31d43ac"
+  },
+  "binary_sha256": {
+    "sonic_state_reader": "c9b2010919cebb9b6ec3b3dc7b9c23e02ec861f863b38054658cbf8ce77ffe4b",
+    "sonic_command_bridge": "2aa59c5723310c2be3869003a3e4a3331c14e3fdedf9a1f5d8dba6e31d4afa94"
+  },
+  "needed_libraries": {
+    "sonic_state_reader": [
+      "librclcpp.so",
+      "libtracetools.so",
+      "liblibstatistics_collector.so",
+      "libstatistics_msgs__rosidl_typesupport_cpp.so",
+      "librcl.so",
+      "librcutils.so",
+      "libunitree_hg__rosidl_typesupport_cpp.so",
+      "libzmq.so.5",
+      "libstdc++.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6",
+      "ld-linux-aarch64.so.1"
+    ],
+    "sonic_command_bridge": [
+      "librclcpp.so",
+      "libtracetools.so",
+      "liblibstatistics_collector.so",
+      "libstatistics_msgs__rosidl_typesupport_cpp.so",
+      "librcl.so",
+      "librcutils.so",
+      "libunitree_hg__rosidl_typesupport_cpp.so",
+      "libzmq.so.5",
+      "libstdc++.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6",
+      "ld-linux-aarch64.so.1"
+    ]
+  },
+  "build_script_sha256": "38931f1d7f946b7c9cd6304e99818b23238ca661fd00178a82876aea47e859fb"
+}

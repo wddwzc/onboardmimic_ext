@@ -1,0 +1,7 @@
+numpy==1.26.4
+msgpack>=0.6.2,<2
+msgpack-numpy
+pyzmq>=18,<28
+PyYAML>=5.3,<7
+opencv-python>=4.8,<4.12
+cyclonedds==0.10.2

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>数据桥配置</title><link rel="stylesheet" href="/style.css"></head>
+<body><main class="config-page">
+<header><div class="brand"><h1>数据桥配置</h1></div><a class="config-back" href="/">返回</a></header>
+<form id="bridge-config">
+<section><h2><label><input id="bridge_enabled" type="checkbox"> 状态桥</label></h2>
+<label>状态端口 <input id="state_port" inputmode="numeric" required></label>
+<label>命令端口 <input id="cmd_port" inputmode="numeric" required></label>
+<label>UDP 端口 <input id="udp_port" inputmode="numeric" required></label>
+<label>UDP 目标 IP <input id="udp_target" placeholder="留空则不发送 UDP" autocomplete="off"></label>
+</section>
+<section><h2><label><input id="camera_enabled" type="checkbox"> 相机</label></h2>
+<p>勾选后，数据桥启动和关闭会带上相机。控制端口作为 --port。UDP 端口和目标 IP 先记在配置里，当前相机程序仍由接收端在 TCP start 里指定 UDP 目的地。</p>
+<label>控制端口 <input id="camera_port" inputmode="numeric" required></label>
+<label>UDP 端口 <input id="camera_udp_port" inputmode="numeric" required></label>
+<label>目标 IP <input id="target_ip" placeholder="留空" autocomplete="off"></label>
+</section>
+<button type="submit">确认</button>
+<p id="message" role="status" aria-live="polite"></p>
+</form>
+</main><script src="/i18n.js"></script><script>
+(()=>{
+ const $=id=>document.getElementById(id);
+ let token='';
+ function port(id){const value=Number($(id).value);if(!Number.isInteger(value))throw Error('端口必须是整数');return value}
+ async function session(){if(token)return token;const r=await fetch('/api/session',{cache:'no-store'});if(!r.ok)throw Error('无法获取会话');token=(await r.json()).token;return token}
+ function fill(data){
+  $('bridge_enabled').checked=!!data.bridge.enabled;$('camera_enabled').checked=!!data.camera.enabled;
+  $('state_port').value=data.bridge.state_port;$('cmd_port').value=data.bridge.cmd_port;$('udp_port').value=data.bridge.udp_port;$('udp_target').value=data.bridge.udp_target||'';
+  $('camera_port').value=data.camera.port;$('camera_udp_port').value=data.camera.udp_port;$('target_ip').value=data.camera.target_ip||'';
+ }
+ async function load(){const r=await fetch('/api/bridge-config',{cache:'no-store'});if(!r.ok)throw Error('无法读取配置');fill(await r.json())}
+ document.getElementById('bridge-config').onsubmit=async event=>{
+  event.preventDefault();$('message').textContent='正在保存…';
+  try{
+   const body={bridge:{enabled:$('bridge_enabled').checked,state_port:port('state_port'),cmd_port:port('cmd_port'),udp_port:port('udp_port'),udp_target:$('udp_target').value.trim()},camera:{enabled:$('camera_enabled').checked,port:port('camera_port'),udp_port:port('camera_udp_port'),target_ip:$('target_ip').value.trim()}};
+   const r=await fetch('/api/bridge-config',{method:'POST',headers:{'Content-Type':'application/json','X-Control-Token':await session()},body:JSON.stringify(body)});
+   const data=await r.json();if(!r.ok)throw Error(data.error||'保存失败');fill(data);$('message').textContent='配置已写入';
+  }catch(error){$('message').textContent='操作未确认：'+error.message}
+ };
+ load().catch(error=>{$('message').textContent=error.message});
+})();
+</script></body></html>

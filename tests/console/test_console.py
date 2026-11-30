@@ -4,6 +4,7 @@ from unittest.mock import Mock
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
 from onboardmimic.console.server import Console,make_server
+from onboardmimic.core.paths import ROOT
 
 class ConsoleTest(unittest.TestCase):
  def setUp(self):
@@ -65,6 +66,100 @@ class ConsoleTest(unittest.TestCase):
    data['updated_at_unix']=time.time();data['streams']['body']['payload'][0]=[0]*7;p.write_text(json.dumps(data));self.assertEqual(self.c.pico_skeleton()['joints'],[])
    data['data_source']='replay';p.write_text(json.dumps(data));self.assertFalse(self.c.pico_skeleton()['available'])
   self.backend.command.assert_not_called();self.backend.control.assert_not_called()
+ def _relay_config(self, bridge=True, camera=False):
+  self.c.bridge_config=Path(self.tmp.name)/'bridge_config.json'
+  self.c.bridge_config.write_text(json.dumps({
+   'bridge':{'enabled':bridge,'state_port':5560,'cmd_port':5561,'udp_port':5562,'udp_target':''},
+   'camera':{'enabled':camera,'port':5555,'udp_port':5556,'target_ip':''},
+  }))
+ def _relay_calls(self, before):
+  return [c.args[0] for c in self.runner.call_args_list[before:]]
+ def test_data_bridge_respects_enabled_flags(self):
+  self.runner.return_value=Mock(returncode=0,stdout='',stderr='')
+  bridge=str(ROOT/'remote_bridge/robot/start_bridge.sh')
+  camera=str(ROOT/'remote_bridge/robot/start_camera.sh')
+  self._relay_config(True, False)
+  before=len(self.runner.call_args_list)
+  self.post('/api/controller',{'action':'start_camera','camera':'stereo'}).close()
+  calls=self._relay_calls(before)
+  self.assertIn(['bash',bridge,'start'],calls)
+  self.assertNotIn(['bash',camera,'stereo'],calls)
+  self._relay_config(True, True)
+  before=len(self.runner.call_args_list)
+  self.post('/api/controller',{'action':'start_camera','camera':'stereo'}).close()
+  calls=self._relay_calls(before)
+  self.assertIn(['bash',bridge,'start'],calls)
+  self.assertIn(['bash',camera,'stereo'],calls)
+  self._relay_config(False, False)
+  before=len(self.runner.call_args_list)
+  with self.assertRaises(HTTPError) as error:
+   self.post('/api/controller',{'action':'start_camera','camera':'stereo'})
+  self.assertEqual(error.exception.code,400)
+  error.exception.close()
+  calls=self._relay_calls(before)
+  self.assertNotIn(['bash',bridge,'start'],calls)
+  self.assertFalse(any(camera in c for c in calls))
+  self.backend.command.assert_not_called()
+ def test_start_camera_runs_state_bridge(self):
+  self.runner.return_value=Mock(returncode=0,stdout='',stderr='')
+  self._relay_config(True, False)
+  self.post('/api/controller',{'action':'start_camera','camera':'stereo'}).close()
+  script=str(ROOT/'remote_bridge/robot/start_bridge.sh')
+  calls=[c.args[0] for c in self.runner.call_args_list]
+  self.assertIn(['bash',script,'start'],calls)
+  self.assertFalse(any('start_camera.sh' in ' '.join(map(str,c)) for c in calls))
+  self.backend.command.assert_not_called()
+ def test_camera_relay_state_ignores_other_processes(self):
+  import os
+  from onboardmimic.console.server import camera_relay_state
+  missing=camera_relay_state(Path(self.tmp.name)/'missing.pid')
+  self.assertFalse(missing['camera_relay_running'])
+  pidfile=Path(self.tmp.name)/'pid'
+  pidfile.write_text(str(os.getpid()))
+  self.assertFalse(camera_relay_state(pidfile)['camera_relay_running'])
+ def test_stop_camera_runs_script_stop(self):
+  self.runner.return_value=Mock(returncode=0,stdout='',stderr='')
+  self.post('/api/controller',{'action':'stop_camera'}).close()
+  script=str(ROOT/'remote_bridge/robot/start_bridge.sh')
+  self.assertIn(['bash',script,'stop'],[c.args[0] for c in self.runner.call_args_list])
+  self.backend.command.assert_not_called()
+ def test_soc_temperatures_reads_zones_and_skips_bad_ones(self):
+  from onboardmimic.console.server import soc_temperatures
+  root=Path(self.tmp.name)/'thermal'
+  for name,kind,temp in (('thermal_zone0','CPU-therm','49812'),('thermal_zone10','tj-therm','51187'),('thermal_zone2','GPU-therm','bad')):
+   (root/name).mkdir(parents=True);(root/name/'type').write_text(kind+'\n');(root/name/'temp').write_text(temp+'\n')
+  (root/'thermal_zone3').mkdir()
+  self.assertEqual(soc_temperatures(root),[{'name':'CPU-therm','celsius':49.8},{'name':'tj-therm','celsius':51.2}])
+  self.assertEqual(soc_temperatures(root/'missing'),[])
+ def test_bridge_rates_reads_file_and_missing_is_empty(self):
+  from onboardmimic.console.server import bridge_rates
+  missing=Path(self.tmp.name)/'missing.json'
+  image=Path(self.tmp.name)/'image.json'
+  stopped=bridge_rates(False,missing,camera_path=image)
+  self.assertEqual(stopped['receive'],[])
+  self.assertEqual(stopped['send'][0],{'topic':'图像','zmq_hz':None,'udp_hz':None})
+  self.assertEqual(bridge_rates(True,missing,camera_path=image)['send'][0]['udp_hz'],None)
+  path=Path(self.tmp.name)/'stats.json'
+  path.write_text(json.dumps({'send':[{'topic':'rt/lowstate','zmq_hz':10,'udp_hz':5}],'receive':[{'topic':'rt/lowcmd','hz':2},{'topic':'teleop','hz':0}]}))
+  image.write_text(json.dumps({'hz':15.5}))
+  rates=bridge_rates(True,path,camera_running=True,camera_path=image)
+  self.assertEqual(rates['send'][0],{'topic':'图像','zmq_hz':None,'udp_hz':15.5})
+  self.assertEqual(rates['send'][1]['zmq_hz'],10)
+  self.assertEqual(rates['receive'][1]['topic'],'teleop')
+  self.assertEqual(rates['receive'][1]['hz'],0)
+ def test_bridge_config_saves_and_rejects_bad_port(self):
+  self.c.bridge_config=Path(self.tmp.name)/'bridge_config.json'
+  with urlopen(self.url+'/api/bridge-config') as response:defaults=json.load(response)
+  self.assertEqual(defaults['bridge']['state_port'],5560)
+  self.assertEqual(defaults['camera']['port'],5555)
+  payload={'bridge':{'state_port':5600,'cmd_port':5601,'udp_port':5602,'udp_target':'192.168.123.100'},'camera':{'port':5555,'udp_port':5556,'target_ip':''}}
+  self.post('/api/bridge-config',payload).close()
+  saved=json.loads(self.c.bridge_config.read_text())
+  self.assertEqual(saved['bridge']['udp_target'],'192.168.123.100')
+  payload['bridge']['udp_port']=0
+  with self.assertRaises(HTTPError) as error:self.post('/api/bridge-config',payload)
+  self.assertEqual(error.exception.code,400)
+  error.exception.close()
  def test_connect_requires_explicit_authorized_post(self):
   with self.assertRaises(HTTPError) as e:self.post('/api/controller',{'action':'connect_services'},False)
   self.assertEqual(e.exception.code,403);self.runner.assert_not_called()
@@ -100,6 +195,35 @@ class ConsoleTest(unittest.TestCase):
   self.c.connect_status.write_text(json.dumps({'phase':'ready','bridge_pid':123}))
   self.assertFalse(self.c.status()['setup_ready'])
   self.assertFalse(self.c.status()['prepare_available'])
+ def test_disconnect_stops_latched_bridge_after_estop(self):
+  self.unit_states()
+  self.assertTrue(self.c.status()['disconnect_available'])
+  self.post('/api/controller',{'action':'disconnect_services'}).close()
+  stops=[c.args[0] for c in self.runner.call_args_list if 'stop' in c.args[0]]
+  self.assertEqual(stops,[['systemctl','--user','stop','onboardmimic-console-connect.service','onboardmimic-bridge.service']])
+  self.backend.command.assert_not_called()
+ def test_estop_stops_controller_then_bridge(self):
+  order=[];self.unit_states();run=self.runner.side_effect
+  self.runner.side_effect=lambda args,**kw:(order.append('bridge') if 'stop' in args else None) or run(args,**kw)
+  self.backend.command.side_effect=lambda action:order.append(action)
+  self.post('/api/controller',{'action':'estop'}).close()
+  self.assertEqual(order,['estop','bridge'])
+  stops=[c.args[0] for c in self.runner.call_args_list if 'stop' in c.args[0]]
+  self.assertEqual(stops,[['systemctl','--user','stop','onboardmimic-console-connect.service','onboardmimic-bridge.service']])
+ def test_estop_stops_bridge_even_if_runtime_unreachable(self):
+  self.unit_states();self.backend.command.side_effect=RuntimeError('runtime down')
+  with self.assertRaises(HTTPError) as error:self.post('/api/controller',{'action':'estop'})
+  error.exception.close()
+  self.assertTrue(any('stop' in c.args[0] and 'onboardmimic-bridge.service' in c.args[0] for c in self.runner.call_args_list))
+ def test_disconnect_refused_while_controller_runs_or_bridge_down(self):
+  for state,pids,bridge in (('active',[123],'active'),('stopped',[],'inactive'),('stopped',[],'failed')):
+   with self.subTest(state=state,bridge=bridge):
+    self.backend.status.return_value.update(state=state,pids=pids)
+    self.unit_states(bridge=bridge)
+    self.assertFalse(self.c.status()['disconnect_available'])
+    with self.assertRaises(HTTPError) as error:self.post('/api/controller',{'action':'disconnect_services'})
+    self.assertEqual(error.exception.code,400);error.exception.close()
+  self.assertFalse(any('stop' in c.args[0] for c in self.runner.call_args_list))
  def test_lateral_allowed_and_removed_actions_rejected(self):
   self.backend.control.return_value={'ok':True}
   for move in ('left','right'):

@@ -9,7 +9,7 @@ class PublicIdentityTests(unittest.TestCase):
     def test_document_and_console_titles_use_platform_identity(self):
         self.assertIn('OnboardMimic',(ROOT/'README.md').read_text())
         for filename in ('index.html','mobile.html'):
-            self.assertIn('<title>OnboardMimic',(ROOT/'onboardmimic/console/static'/filename).read_text())
+            self.assertIn('<title>D-Robotics',(ROOT/'onboardmimic/console/static'/filename).read_text())
     def test_fresh_user_and_receiver_units_use_current_namespace(self):
         root=Path('/opt/OnboardMimic');config=Path('/home/example/.config/onboardmimic')
         units=render_units(root,config)

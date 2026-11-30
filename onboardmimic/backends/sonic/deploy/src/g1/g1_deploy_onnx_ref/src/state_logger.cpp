@@ -177,6 +177,33 @@ bool StateLogger::LogPostState(const std::span<double>& token_state, int encoder
   return true;
 }
 
+bool StateLogger::AnnotateInferStatus(
+    bool infer_mode, bool infer_executing, bool infer_frozen, bool infer_settled, double token_hz) {
+  std::lock_guard<std::mutex> lock(ring_mutex_);
+  if (size_ == 0) return false;
+  const size_t newest_idx = (start_ + size_ - 1) % capacity_;
+  Entry& newest = ring_[newest_idx];
+  newest.infer_mode = infer_mode;
+  newest.infer_executing = infer_executing;
+  newest.infer_frozen = infer_frozen;
+  newest.infer_settled = infer_settled;
+  newest.token_hz = token_hz;
+  return true;
+}
+
+bool StateLogger::AnnotateInferStop(
+    const std::string& reason, int motor, double delta, double held, double target) {
+  std::lock_guard<std::mutex> lock(ring_mutex_);
+  if (size_ == 0) return false;
+  Entry& newest = ring_[(start_ + size_ - 1) % capacity_];
+  newest.infer_stop_reason = reason;
+  newest.infer_reject_motor = motor;
+  newest.infer_reject_delta = delta;
+  newest.infer_reject_held = held;
+  newest.infer_reject_target = target;
+  return true;
+}
+
 bool StateLogger::LogLowerBodyEnergyGovernor(
     const lower_body_energy_governor::Result& result) {
   std::lock_guard<std::mutex> lock(ring_mutex_);

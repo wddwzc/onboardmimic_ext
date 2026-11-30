@@ -131,4 +131,95 @@ class PoseModeTest(NativeTest):
         self.now+=2.01;self.refresh();self.g.tick();self.assertEqual(self.g.input_mode,'planner')
         with self.assertRaises(ValueError):self.g.request('/api/control',old)
 
+class InferModeTest(NativeTest):
+    def ready(self, hz=25.0, settled=True, infer=False):
+        self.activate()
+        self.now += .6
+        self.refresh()
+        self.g.tick()
+        self.g.ingest('g1_debug', {
+            'encoder_mode': 0, 'play': True, 'token_hz': hz,
+            'infer_mode': infer, 'infer_settled': settled, 'infer_executing': False})
+
+    def test_low_rate_and_motion_refuse_entry(self):
+        self.activate()
+        self.g.ingest('g1_debug', {'encoder_mode': 0, 'play': True, 'token_hz': 25})
+        with self.assertRaises(ValueError):
+            self.command('select_infer')
+        self.now += .6
+        self.refresh()
+        self.g.tick()
+        self.g.ingest('g1_debug', {'encoder_mode': 0, 'play': True, 'token_hz': 19, 'infer_mode': False})
+        with self.assertRaises(ValueError):
+            self.command('select_infer')
+        self.assertEqual(self.g.input_mode, 'planner')
+        self.assertEqual(self.proc.kills, 0)
+
+    def test_enter_execute_pause_and_rate_loss_hold_stand(self):
+        self.ready()
+        self.assertTrue(self.g.status()['infer_enter_available'])
+        self.command('select_infer')
+        self.assertTrue(self.g.mode_pending)
+        self.assertEqual(self.g.input_mode, 'infer')
+        self.assertEqual(self.g.process.pid, self.proc.pid)
+        self.now += .12
+        self.refresh()
+        self.g.ingest('g1_debug', {
+            'infer_mode': True, 'play': False, 'encoder_mode': 0,
+            'token_hz': 25, 'infer_settled': True, 'infer_executing': False})
+        self.g.tick()
+        self.assertFalse(self.g.mode_pending)
+        with self.assertRaises(ValueError):
+            self.g.request('/api/control', self.packet(move='forward'))
+        self.command('start_infer')
+        self.assertTrue(self.g.infer_executing)
+        with self.assertRaises(ValueError):
+            self.command('start_infer')
+        self.command('pause_infer')
+        self.assertTrue(self.g.infer_executing)
+        self.assertTrue(self.g.status()['infer_frozen'])
+        self.g.ingest('g1_debug', {
+            'infer_mode': True, 'play': True, 'encoder_mode': 0,
+            'token_hz': 10, 'infer_settled': False, 'infer_executing': True})
+        self.g.tick()
+        self.assertTrue(self.g.infer_executing)
+        with self.assertRaises(ValueError):
+            self.command('start_infer')
+        self.g.ingest('g1_debug', {
+            'infer_mode': True, 'play': True, 'encoder_mode': 0,
+            'token_hz': 25, 'infer_settled': False, 'infer_executing': True})
+        self.command('start_infer')
+        self.assertTrue(self.g.infer_executing)
+        self.assertFalse(self.g.infer_frozen)
+        self.command('pause_infer')
+        self.command('reset_infer')
+        self.assertFalse(self.g.infer_executing)
+        self.assertFalse(self.g.infer_frozen)
+        self.assertEqual(self.g.input_mode, 'infer')
+        with self.assertRaises(ValueError):
+            self.command('pause_infer')
+        self.g.ingest('g1_debug', {
+            'infer_mode': True, 'play': True, 'encoder_mode': 0,
+            'token_hz': 25, 'infer_settled': True, 'infer_executing': False})
+        self.command('start_infer')
+        self.g.ingest('g1_debug', {
+            'infer_mode': True, 'play': True, 'encoder_mode': 0,
+            'token_hz': 10, 'infer_settled': True, 'infer_executing': False})
+        self.g.tick()
+        self.assertFalse(self.g.infer_executing)
+        self.assertEqual(self.g.input_mode, 'infer')
+        self.assertEqual(self.proc.kills, 0)
+        self.assertEqual(self.launches, 1)
+
+    def test_ack_timeout_returns_planner_without_killing(self):
+        self.ready()
+        self.command('select_infer')
+        self.now += 2.01
+        self.refresh()
+        self.g.tick()
+        self.assertEqual(self.g.input_mode, 'planner')
+        self.assertTrue(self.g.mode_pending)
+        self.assertEqual(self.proc.kills, 0)
+
+
 if __name__=='__main__': unittest.main()

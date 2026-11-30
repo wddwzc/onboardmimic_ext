@@ -1,0 +1,3 @@
+[console_scripts]
+eh2-realsense-relay = robot.realsense:main
+eh2-robot-bridge = robot.bridge:main

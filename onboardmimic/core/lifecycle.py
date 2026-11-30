@@ -29,6 +29,11 @@ class Lifecycle(Gateway):
         self.mode_requested_at = 0.
         self.mode_error = ''
         self.policy_feedback = None
+        self.infer_executing = False
+        self.infer_frozen = False
+        self.token_hz = 0.0
+        self.infer_settled = False
+        self.infer_execute_since = None
 
     def ingest(self, topic, value):
         with self.lock:
@@ -36,6 +41,8 @@ class Lifecycle(Gateway):
             normalized = self.backend.decode_status(topic, value)
             if normalized is not None:
                 self.policy_feedback = (self.clock(), normalized)
+                self.token_hz = float(normalized.get('token_hz') or 0.0)
+                self.infer_settled = bool(normalized.get('infer_settled'))
             if topic in self.robot.state_topics:
                 self.latest[topic] = (self.clock(), value)
 
@@ -54,6 +61,7 @@ class Lifecycle(Gateway):
         self.sequence.clear()
         self.lease.stop()
         self.input_mode = 'planner'
+        self.stop_infer_execution()
         self.mode_pending = False
         self.last_packet = None
         self.start_pending = False
@@ -100,7 +108,7 @@ class Lifecycle(Gateway):
                 return
             self.tick_mode(now)
             if self.phase != 'active': return
-            if self.input_mode == 'pose' or self.mode_pending:
+            if self.input_mode in ('pose', 'infer') or self.mode_pending:
                 self.last_packet = None
                 self.still_since = None
                 return
@@ -135,6 +143,10 @@ class Lifecycle(Gateway):
                         pose_input_detail=self.pose_reader.snapshot().get('reason','') if self.pose_reader else 'Pose 适配器未加载',
                         input_mode_switch_available=self.phase == 'active' and not self.mode_pending,
                         planner_control_allowed=self.input_mode == 'planner' and not self.mode_pending,
+                        token_hz=self.token_hz, infer_executing=self.input_mode == 'infer' and self.infer_executing,
+                        infer_frozen=self.input_mode == 'infer' and self.infer_executing and self.infer_frozen,
+                        infer_settled=self.infer_settled,
+                        infer_enter_available=self.phase == 'active' and not self.mode_pending and self.input_mode == 'planner' and self.token_hz >= 20 and self.stationary(t),
                         telemetry={k: v for k, v in t.items() if k not in ('q', 'dq')},
                         epoch=self.epoch, ticket=self.ticket(), ticket_ttl_ms=250,
                         lease_remaining_ms=max(0, round((self.lease.deadline-self.clock())*1000)))
@@ -187,8 +199,28 @@ class Lifecycle(Gateway):
             now = self.clock()
             if route == '/api/controller':
                 action = x.get('action')
-                if action in ('select_pose', 'select_planner'):
-                    self.select_mode('pose' if action == 'select_pose' else 'planner', x)
+                if action in ('select_pose', 'select_planner', 'select_infer'):
+                    self.select_mode('pose' if action == 'select_pose' else 'infer' if action == 'select_infer' else 'planner', x)
+                elif action == 'start_infer':
+                    if self.phase != 'active' or self.input_mode != 'infer' or self.mode_pending or not self.alive():
+                        raise ValueError('请先进入 Infer 并等待切换完成')
+                    if self.token_hz < 20:
+                        raise ValueError('Token 频率低于 20 Hz，不能开始执行')
+                    if self.infer_executing and not self.infer_frozen:
+                        raise ValueError('推理已在执行')
+                    if not self.infer_executing and not self.infer_settled:
+                        raise ValueError('Planner 站立尚未稳住')
+                    self.infer_executing = True
+                    self.infer_frozen = False
+                    self.infer_execute_since = now
+                elif action == 'pause_infer':
+                    if self.input_mode != 'infer' or not self.infer_executing:
+                        raise ValueError('推理未在执行，无法暂停')
+                    self.infer_frozen = True
+                elif action == 'reset_infer':
+                    if self.input_mode != 'infer':
+                        raise ValueError('当前不在 Infer')
+                    self.stop_infer_execution()
                 elif action == 'prepare_pose':
                     if self.phase not in ('stopped', 'error') or self.alive():
                         raise ValueError('请先急停再重新准备')
@@ -202,6 +234,7 @@ class Lifecycle(Gateway):
                         raise ValueError('检查期间反馈过期')
                     self.lease = PlannerLease(self.lease.default_speed, max_speed=self.backend.max_speed)
                     self.failure = ''
+                    self.mode_error = ''
                     self.still_since = None
                     self.phase = 'loading'
                     self.phase_deadline = self.clock()+self.backend.prepare_timeout
@@ -227,6 +260,13 @@ class Lifecycle(Gateway):
         self.epoch=secrets.token_hex(16);self.sequence.clear()
         self.input_mode=mode;self.mode_pending=True;self.mode_requested_at=self.clock()
         self.mode_error=reason;self.still_since=None
+        if mode != 'infer':
+            self.stop_infer_execution()
+
+    def stop_infer_execution(self):
+        self.infer_executing = False
+        self.infer_frozen = False
+        self.infer_execute_since = None
 
     def select_mode(self,mode,x):
         if mode not in self.backend.capabilities:
@@ -241,6 +281,11 @@ class Lifecycle(Gateway):
             if not self.policy_feedback or self.clock()-self.policy_feedback[0]>.5:
                 raise ValueError('控制器 模式反馈未就绪')
             if not self.pose_reader.snapshot()['ready']:raise ValueError('检查期间人体追踪数据已过期')
+        if mode=='infer':
+            if not self.stationary(self.telemetry()):raise ValueError('请先停止行走并等待站稳')
+            if self.token_hz < 20:raise ValueError('Token 频率低于 20 Hz，不能进入 Infer')
+            if not self.policy_feedback or self.clock()-self.policy_feedback[0]>.5:
+                raise ValueError('控制器 模式反馈未就绪')
         self.begin_mode(mode)
 
     def tick_mode(self,now):
@@ -252,6 +297,19 @@ class Lifecycle(Gateway):
             if (not self.policy_feedback or now-self.policy_feedback[0]>.5 or
                 self.policy_feedback[1].get('mode')!='pose' or self.policy_feedback[1].get('playing') is not True):
                 self.begin_mode('planner','控制器 Pose 状态失效，返回 Planner')
+        if self.input_mode=='infer' and not self.mode_pending:
+            if (not self.policy_feedback or now-self.policy_feedback[0]>.5 or
+                self.policy_feedback[1].get('mode')!='infer' or self.policy_feedback[1].get('playing') is not True):
+                self.begin_mode('planner','控制器 Infer 状态失效，返回 Planner')
+            elif self.infer_executing and not self.infer_frozen and self.token_hz < 20:
+                self.stop_infer_execution()
+                self.mode_error = 'Token 频率低于 20 Hz，已回到 Planner 站立'
+            elif (self.infer_executing and self.infer_execute_since is not None and
+                  now-self.infer_execute_since > .3 and
+                  self.policy_feedback[1].get('infer_executing') is False):
+                self.stop_infer_execution()
+                self.mode_error = (self.policy_feedback[1].get('infer_stop_detail') or
+                                   '推理未保持执行（控制器未给出原因）') + '，已回到 Planner 站立'
         if not self.mode_pending:return
         if self.policy_feedback:
             at,value=self.policy_feedback
@@ -259,7 +317,8 @@ class Lifecycle(Gateway):
             if at>self.mode_requested_at+.1 and now-at<.25 and expected and value.get('playing') is True:
                 self.mode_pending=False;return
         if now-self.mode_requested_at>2:
-            if self.input_mode=='pose':self.begin_mode('planner','Pose 接管未确认，返回 Planner')
+            if self.input_mode in ('pose', 'infer'):
+                self.begin_mode('planner','模式接管未确认，返回 Planner')
             else:self.halt('Planner 回退超时，控制器未确认模式')
 
     def validate_fresh(self, x):
@@ -272,6 +331,8 @@ class Lifecycle(Gateway):
             self.lease.accept(x, now)
             if self.phase == 'active' and self.input_mode == 'pose':
                 self.begin_mode('planner', '已请求停止 Pose，返回 Planner 待命')
+            elif self.phase == 'active' and self.input_mode == 'infer':
+                self.begin_mode('planner', '已请求停止 Infer，返回 Planner 待命')
             return
         if 'planner' not in self.backend.capabilities:
             raise ValueError('控制器不支持 Planner')

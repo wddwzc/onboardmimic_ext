@@ -35,6 +35,9 @@ def build_command_message(
     planner: bool,
     delta_heading: float | None = None,
     reset_stream_protocol: bool = False,
+    infer: bool | None = None,
+    infer_execute: bool | None = None,
+    infer_freeze: bool | None = None,
 ) -> bytes:
     """
     Assemble a 'command' topic message:
@@ -43,6 +46,9 @@ def build_command_message(
       - planner: u8 (1=planner mode, 0=streamed motion)
       - delta_heading: f32 (optional, yaw relative to heading command in radians)
       - reset_stream_protocol: u8 (optional one-shot v1/v2/v3/v4 handoff)
+      - infer: u8 (optional; omitted leaves the controller's infer level unchanged)
+      - infer_execute: u8 (optional; omitted leaves decoder execution unchanged)
+      - infer_freeze: u8 (optional; 1 keeps the decoder on its last token)
     Returns: bytes ready to send via socket.send()
     """
     fields = [
@@ -66,6 +72,16 @@ def build_command_message(
     if reset_stream_protocol:
         fields.append({"name": "reset_stream_protocol", "dtype": "u8", "shape": [1]})
         payload += struct.pack("B", 1)
+
+    if infer is not None:
+        fields.append({"name": "infer", "dtype": "u8", "shape": [1]})
+        payload += struct.pack("B", 1 if infer else 0)
+    if infer_execute is not None:
+        fields.append({"name": "infer_execute", "dtype": "u8", "shape": [1]})
+        payload += struct.pack("B", 1 if infer_execute else 0)
+    if infer_freeze is not None:
+        fields.append({"name": "infer_freeze", "dtype": "u8", "shape": [1]})
+        payload += struct.pack("B", 1 if infer_freeze else 0)
 
     header = _build_header(fields, version=1, count=1)
 

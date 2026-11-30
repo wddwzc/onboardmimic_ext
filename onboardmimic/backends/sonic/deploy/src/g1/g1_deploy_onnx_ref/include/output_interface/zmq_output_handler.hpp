@@ -286,11 +286,11 @@ private:
             has_heading_state = true;
         }
 
-        // State-logger fields: 64 base + 2 optional heading. `last_action`
+        // State-logger fields: 74 base + 2 optional heading. `last_action`
         // preserves the pre-inference logger semantics; `policy_action` is the
         // action produced from this tick's measured state.
         // Visualisation fields: output_data_map_.size() (typically 11)
-        int num_state_fields = has_heading_state ? 66 : 64;
+        int num_state_fields = has_heading_state ? 76 : 74;
         int num_viz_fields = static_cast<int>(output_data_map_.size());
         pk.pack_map(num_state_fields + num_viz_fields);
 
@@ -418,6 +418,36 @@ private:
 
         pk.pack("play");
         pk.pack(state.play);
+
+        pk.pack("infer_mode");
+        pk.pack(state.infer_mode);
+
+        pk.pack("infer_executing");
+        pk.pack(state.infer_executing);
+
+        pk.pack("infer_frozen");
+        pk.pack(state.infer_frozen);
+
+        pk.pack("infer_settled");
+        pk.pack(state.infer_settled);
+
+        pk.pack("token_hz");
+        pk.pack(state.token_hz);
+
+        pk.pack("infer_stop_reason");
+        pk.pack(state.infer_stop_reason);
+
+        pk.pack("infer_reject_motor");
+        pk.pack(state.infer_reject_motor);
+
+        pk.pack("infer_reject_delta");
+        pk.pack(state.infer_reject_delta);
+
+        pk.pack("infer_reject_held");
+        pk.pack(state.infer_reject_held);
+
+        pk.pack("infer_reject_target");
+        pk.pack(state.infer_reject_target);
 
         // Motor temperature: hardware order, 2 values per motor (winding, driver)
         pk.pack("motor_temperature");

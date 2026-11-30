@@ -1,0 +1,19 @@
+[Unit]
+Description=Teleop RealSense relay (TCP control, UDP images)
+After=network.target
+
+[Service]
+Type=simple
+User=unitree
+Environment="HOME=/home/unitree"
+Environment="EGH_ROBOT_VENV=/home/unitree/Projects/teleop_bridge/.venv-robot"
+Environment="UNITREE_NETWORK_INTERFACE=enP8p1s0"
+WorkingDirectory=/home/unitree/Projects/teleop_bridge
+ExecStart=/home/unitree/Projects/teleop_bridge/robot/start_realsense.sh
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

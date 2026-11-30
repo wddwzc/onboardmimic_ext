@@ -1,0 +1,1 @@
+scp robot/* dgjqr@192.168.31.10:/home/dgjqr/GR00T-WholeBodyControl/compare/remote_bridge/robot/

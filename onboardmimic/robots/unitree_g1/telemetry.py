@@ -18,11 +18,21 @@ def feedback(latest, target, now):
             return {'fresh': True, 'valid': False}
         return dict(fresh=True, valid=True, age_ms=round(age*1000), q=q, dq=dq,
                     faults=[i for i, m in enumerate(motors) if m.get('motorstate', 0)],
+                    motor_temperature=[_temperature(m) for m in motors],
                     max_speed_rad_s=max(map(abs, dq)),
                     max_error_rad=max(abs(a-b) for a, b in zip(q, target)),
                     upright=1-2*(quat[1]**2+quat[2]**2)/sum(v*v for v in quat) > math.cos(.35))
     except (KeyError, TypeError, ValueError, OverflowError):
         return {'fresh': False, 'valid': False}
+
+
+def _temperature(motor):
+    """Display-only: the two int16 readings from MotorState.temperature."""
+    values = motor.get('temperature')
+    if not isinstance(values, (list, tuple)):
+        return [None, None]
+    return [v if type(v) in (int, float) and math.isfinite(v) else None
+            for v in (list(values) + [None, None])[:2]]
 
 
 def safe(t):

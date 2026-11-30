@@ -64,11 +64,16 @@ class Transport:
                     if self.gateway.start_pending:
                         pub.send(build_planner_message(0,[0,0,0],[1,0,0],speed=0))
                         pub.send(build_command_message(True,False,True))
-                    elif self.gateway.phase == 'active' and (self.gateway.input_mode == 'pose' or self.gateway.mode_pending):
-                        is_planner = self.gateway.input_mode == 'planner'
-                        if self.gateway.mode_pending:
-                            pub.send(build_command_message(True,False,is_planner))
-                        if is_planner:
+                    elif self.gateway.phase == 'active' and (self.gateway.input_mode in ('pose', 'infer') or self.gateway.mode_pending):
+                        is_planner = self.gateway.input_mode != 'pose'
+                        if self.gateway.mode_pending or self.gateway.input_mode == 'infer':
+                            executing = self.gateway.input_mode == 'infer' and self.gateway.infer_executing
+                            pub.send(build_command_message(
+                                True, False, is_planner,
+                                infer=self.gateway.input_mode == 'infer',
+                                infer_execute=executing,
+                                infer_freeze=executing and self.gateway.infer_frozen))
+                        if self.gateway.input_mode != 'pose':
                             pub.send(build_planner_message(0,[0,0,0],[1,0,0],speed=0))
                         else:
                             snap = self.gateway.pose_reader.snapshot()

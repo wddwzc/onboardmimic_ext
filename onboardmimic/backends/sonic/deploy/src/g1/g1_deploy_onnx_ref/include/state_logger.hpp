@@ -126,6 +126,18 @@ class StateLogger {
     int encoder_mode = -2;          // Encoder mode when token state was generated; -2: no token state, -1: need token but no encoder, 0,1,2,...: encoder mode.
     std::string motion_name = "";   // Name of the motion sequence being executed
     bool play = false;              // Operator play state (controls motion playback)
+    bool infer_mode = false;       // Inference mode is holding or executing.
+    bool infer_executing = false;  // Decoder is driving the motors.
+    bool infer_frozen = false;     // Decoder is driving the motors on the last token.
+    bool infer_settled = false;    // Default-stand blend has finished.
+    double token_hz = 0.0;         // Accepted 64-D tokens in the last second.
+    // Why the decoder last stopped driving: "", "continuity", "token_rate" or
+    // "token_unavailable". Cleared when the decoder starts driving again.
+    std::string infer_stop_reason = "";
+    int infer_reject_motor = -1;       // Hardware motor index, -1 if not a continuity stop.
+    double infer_reject_delta = 0.0;   // |target - held| in rad (NaN if non-finite).
+    double infer_reject_held = 0.0;    // Held target of that motor, rad.
+    double infer_reject_target = 0.0;  // First decoder target of that motor, rad.
 
     // Same-tick post-command diagnostics for the optional lower-body energy
     // governor. Arrays are in MuJoCo/hardware order (12 leg joints).
@@ -263,6 +275,12 @@ class StateLogger {
    * @param play Operator play state (controls motion playback)
    */
   bool LogPostState(const std::span<double>& token_state, int encoder_mode = -2, const std::string& motion_name = "", bool play = false);
+
+  /// Update inference status on the newest entry. Safe to call after LogPostState.
+  bool AnnotateInferStatus(bool infer_mode, bool infer_executing, bool infer_frozen, bool infer_settled, double token_hz);
+
+  /// Record why inference last stopped on the newest entry.
+  bool AnnotateInferStop(const std::string& reason, int motor, double delta, double held, double target);
 
   /**
    * Attach the command generated later in the same control tick to the newest

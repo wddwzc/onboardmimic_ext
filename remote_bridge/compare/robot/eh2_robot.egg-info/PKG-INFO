@@ -1,0 +1,13 @@
+Metadata-Version: 2.1
+Name: eh2-robot
+Version: 0.1.0
+Summary: EgoHumanoid robot-side integration adapters
+Requires-Python: >=3.8
+Requires-Dist: numpy<2,>=1.24
+Requires-Dist: msgpack<2,>=0.6.2
+Provides-Extra: bridge
+Requires-Dist: pyzmq<28,>=18; extra == "bridge"
+Requires-Dist: PyYAML<7,>=5.3; extra == "bridge"
+Provides-Extra: camera
+Requires-Dist: pyrealsense2<2.57,>=2.54; extra == "camera"
+Requires-Dist: opencv-python<4.12,>=4.8; extra == "camera"

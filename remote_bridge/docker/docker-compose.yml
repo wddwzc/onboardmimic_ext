@@ -1,0 +1,23 @@
+name: remote_bridge
+
+services:
+  remote-bridge:
+    build:
+      context: ../../..
+      dockerfile: compare/remote_bridge/docker/Dockerfile
+    image: remote-bridge:latest
+    container_name: remote-bridge
+    network_mode: host
+    stdin_open: true
+    tty: true
+    working_dir: /opt/remote_bridge
+    environment:
+      PYTHONPATH: /opt/app
+      PYTHONUNBUFFERED: "1"
+      DISPLAY: ${DISPLAY:-:1}
+      QT_X11_NO_MITSHM: "1"
+    volumes:
+      - ..:/opt/remote_bridge
+      - ../../../gear_sonic:/opt/app/gear_sonic
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    command: ["sleep", "infinity"]

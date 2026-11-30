@@ -1,0 +1,17 @@
+{
+    "side": "both",
+    "udp_port": 50001,
+    "left": {
+      "hand_sn": "WH2JA01261024002",
+      "hand_ip": "192.168.123.232",
+      "glove_sn": "WG1JA01B9J8AA135",
+      "glove_ip": "192.168.123.230"
+    },
+    "right": {
+      "hand_sn": "WH2KA01261117007",
+      "hand_ip": "192.168.123.233",
+      "glove_sn": "WG1KA06260821530",
+      "glove_ip": "192.168.123.231"
+    }
+  }
+  

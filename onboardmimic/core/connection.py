@@ -21,6 +21,10 @@ class ServiceConnection:
                      and bridge_props.get('MainPID', '0').isdigit() and int(bridge_props.get('MainPID', '0')) > 0)
         s['setup_state'] = setup
         s['setup_available'] = s.get('state') in ('stopped','error') and not s.get('pids') and setup != 'activating'
+        # A stopped controller leaves the bridge publishing latched damping on the
+        # motor topic; another controller must not start until it is stopped.
+        s['disconnect_available'] = bool(s['setup_available'] and not bridge.returncode and
+                                         bridge_props.get('ActiveState') in ('active','activating'))
         s['setup_error'], s['setup_message'] = '', ''
         try:
             progress = json.loads(self.connect_status.read_text())
@@ -49,3 +53,8 @@ class ServiceConnection:
 
     def cancel(self, runner):
         return self.systemctl(runner,'stop',self.connect_unit)
+
+    def disconnect(self, runner):
+        # Bridge shutdown may wait for ROS teardown; the 4 s status timeout is too short.
+        return runner(['systemctl','--user','stop',self.connect_unit,self.bridge_unit],
+                      capture_output=True,text=True,timeout=20)

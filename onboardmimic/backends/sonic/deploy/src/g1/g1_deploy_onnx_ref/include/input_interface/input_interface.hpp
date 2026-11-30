@@ -153,6 +153,15 @@ public:
     virtual bool RequiresPlannerForControlStart() const {
       return false;
     }
+
+    /// Latest optional infer level. False when the active interface has no infer command.
+    virtual bool InferRequested() const { return false; }
+
+    /// Latest optional infer-execute level. False until the operator starts execution.
+    virtual bool InferExecuteRequested() const { return false; }
+
+    /// Latest optional infer-freeze level. While set the decoder keeps running on the last token.
+    virtual bool InferFreezeRequested() const { return false; }
     
     /**
      * @brief Retrieve the latest external token-state vector (if any).

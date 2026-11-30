@@ -30,11 +30,13 @@
  *
  * Packed binary layout sent by the remote controller:
  *   { start: bool, stop: bool, planner: bool, delta_heading?: f32/f64,
- *     reset_stream_protocol?: bool }
+ *     reset_stream_protocol?: bool, infer?: bool, infer_execute?: bool,
+ *     infer_freeze?: bool }
  *
  * Multiple messages between two update() calls are accumulated using OR logic
  * for start/stop (so a transient pulse is never lost), while the planner flag
- * is overwritten with the latest value.
+ * is overwritten with the latest value. infer, infer_execute and infer_freeze are optional
+ * levels: a message that omits them leaves the previous level unchanged.
  */
 struct CommandMessage {
   bool start = false;     ///< When true, request the control system to start.
@@ -44,6 +46,12 @@ struct CommandMessage {
   bool reset_stream_protocol = false;  ///< Clear only the streamed wire protocol
                                        ///< so an intentional SMPL→token handoff
                                        ///< can keep the converged physical state.
+  bool has_infer = false;          ///< True when this message carried infer.
+  bool infer = false;              ///< Arm inference mode; the planner keeps balancing until execution.
+  bool has_infer_execute = false;  ///< True when this message carried infer_execute.
+  bool infer_execute = false;      ///< Run the decoder on the latest token.
+  bool has_infer_freeze = false;   ///< True when this message carried infer_freeze.
+  bool infer_freeze = false;       ///< Keep the decoder on the last token instead of the latest.
   /// Optional absolute heading override (radians).  When set, the value is
   /// written directly into HeadingState.delta_heading.
   std::optional<double> delta_heading;

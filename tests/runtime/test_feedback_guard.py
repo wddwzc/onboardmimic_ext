@@ -38,6 +38,24 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(h.status['session'], 'second')
 
 
+class TemperatureTests(unittest.TestCase):
+    def latest(self, motors):
+        return {'rt/lowstate': (1., {'motor_state': motors}),
+                'rt/secondary_imu': (1., {'quaternion': [1., 0., 0., 0.]})}
+
+    def test_motor_temperature_is_reported_without_changing_safety(self):
+        from onboardmimic.robots.unitree_g1.telemetry import feedback, safe
+        motors = [dict(q=0., dq=0., motorstate=0, temperature=[30 + i, 40 + i]) for i in range(29)]
+        motors[3] = dict(q=0., dq=0., motorstate=0)
+        motors[4] = dict(q=0., dq=0., motorstate=0, temperature=[90, 'x'])
+        t = feedback(self.latest(motors), [0.] * 29, 1.1)
+        self.assertEqual(len(t['motor_temperature']), 29)
+        self.assertEqual(t['motor_temperature'][0], [30, 40])
+        self.assertEqual(t['motor_temperature'][3], [None, None])
+        self.assertEqual(t['motor_temperature'][4], [90, None])
+        self.assertTrue(safe(t))
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.now=100.;self.seq=0;self.source_seq=0;self.proc=Process();self.log=''

@@ -1,6 +1,10 @@
 /* Registry-driven robot/WBC selector. Reading configuration never sends control. */
 (()=>{
  const $=id=>document.getElementById(id);
+ if(!$('robot-select')||!$('wbc-select')||!$('platform-apply')){
+  window.onboardMimicPlatform={update(){},setSelectionHandler(){}};
+  return;
+ }
  let catalog=null,status={},selectionHandler=null,pending=false,draft=null,selectionError=false;
  const same=(a,b)=>a?.robot_id===b?.robot_id&&a?.backend_id===b?.backend_id;
  const stopped=()=>status.mode==='onboard_real'&&status.state==='stopped'&&
