@@ -10,8 +10,10 @@ Uplink: /lowstate, /odommodestate, /dex3/left/state, /dex3/right/state,
 rt/wuji/left/state, rt/wuji/right/state.
 Downlink: rt/lowcmd, rt/dex3/left/cmd, rt/dex3/right/cmd.
 Wuji commands use a separate SUB: rt/wuji/left/cmd, rt/wuji/right/cmd.
-UDP state is one datagram per topic at a fixed 100 Hz. ROS2 callbacks stay
-at the source rate and only refresh the latest cache.
+UDP state is one datagram per topic. lowstate has its own port and thread:
+each ROS2 sample wakes the sender, which sends it at once. Odometry (about
+20 Hz at the source) goes out once per new sample on both ZMQ and UDP;
+hands go over UDP at 100 Hz.
 
 Architecture:
     Robot                                       Host
@@ -22,6 +24,7 @@ Architecture:
     │  - PUB :5560 state      │                 │                         │
     │  - SUB :5561 cmd        │                 │                         │
     │  - UDP :5562 per topic  │  ─── UDP ──→    │  udp_receiver.py        │
+    │  - UDP :5563 lowstate   │  ─── UDP ──→    │  (lowstate thread)      │
     └─────────────────────────┘                 └─────────────────────────┘
 
 Requires sourced ROS 2, Unitree messages, and Dex3 hand messages.
@@ -101,7 +104,7 @@ def _load_wuji_driver():
     spec.loader.exec_module(module)
     return module.WujiDriver
 
-# Keep this much arrival history so a 100 Hz slot can pick its own sample.
+# Keep this much arrival history so each UDP slot can pick its own sample.
 STATE_HISTORY_SEC = 0.1
 STATE_HISTORY_DEPTH = 64
 BRIDGE_STATS_PATH = "/tmp/onboardmimic-state-bridge-stats.json"
@@ -130,6 +133,7 @@ class BridgeConfig:
     enable_udp_state: bool = True
     udp_target_ip: str = ""
     udp_rate: float = 100.0
+    lowstate_udp_port: int = 5563
     enable_odometry: bool = True
     odometry_topic: str = "/odommodestate"
     enable_wuji: bool = False
@@ -144,7 +148,7 @@ class Ros2Bridge(Node):
         self.config = config
 
         # Arrival history for the last 0.1 s. The UDP sender picks the sample
-        # that was current at each 100 Hz slot instead of whatever arrived last.
+        # that was current at each slot instead of whatever arrived last.
         self._state_lock = threading.Lock()
         self._state_history = {
             "rt/lowstate": deque(),
@@ -152,6 +156,9 @@ class Ros2Bridge(Node):
             "rt/dex3/left/state": deque(),
             "rt/dex3/right/state": deque(),
         }
+        # Newest lowstate not yet taken by the lowstate UDP sender.
+        self.lowstate_cond = threading.Condition()
+        self.lowstate_pending = None
 
         # BEST_EFFORT matches the firmware. Depth covers the 0.1 s window so a
         # short executor stall does not drop the samples we still need.
@@ -207,7 +214,7 @@ class Ros2Bridge(Node):
                 history.popleft()
 
     def message_at(self, topic: str, slot: float):
-        """Newest sample whose arrival time is at or before this 100 Hz slot."""
+        """Newest sample whose arrival time is at or before this UDP slot."""
         with self._state_lock:
             chosen = None
             for arrived, msg in self._state_history.get(topic, ()):
@@ -226,6 +233,18 @@ class Ros2Bridge(Node):
 
     def _lowstate_cb(self, msg: LowState):
         self._record_state("rt/lowstate", msg)
+        with self.lowstate_cond:
+            self.lowstate_pending = msg
+            self.lowstate_cond.notify()
+
+    def take_lowstate(self, timeout: float):
+        """Wait for a lowstate newer than the last one taken, or None on timeout."""
+        with self.lowstate_cond:
+            if self.lowstate_pending is None:
+                self.lowstate_cond.wait(timeout)
+            msg = self.lowstate_pending
+            self.lowstate_pending = None
+            return msg
 
     def _left_hand_cb(self, msg: HandState):
         self._record_state("rt/dex3/left/state", msg)
@@ -411,6 +430,77 @@ class TeleopPackedRelay:
         return self._tokens
 
 
+class LowstateUdpSender:
+    """Send each new /lowstate sample on its own UDP port from its own thread.
+
+    The ROS2 callback only hands the message over. If several samples arrive
+    while one is being packed, only the newest is sent. A full send queue
+    drops the datagram instead of waiting.
+    """
+
+    TOPIC = "rt/lowstate"
+
+    def __init__(self, node: "Ros2Bridge", target_ip: str, port: int):
+        self._node = node
+        self._target = (target_ip, port)
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._socket: Optional[socket.socket] = None
+        self._sequence = 0
+        self.sent = 0
+        self.dropped = 0
+
+    def start(self) -> bool:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 18)
+            # DSCP EF puts the datagrams in the Wi-Fi WMM voice queue.
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+            sock.setblocking(False)
+        except OSError as exc:
+            print(f"[Bridge] lowstate UDP init failed: {exc}")
+            return False
+        self._socket = sock
+        self._thread = threading.Thread(
+            target=self._loop, name="lowstate-udp", daemon=True
+        )
+        self._thread.start()
+        print(
+            f"[Bridge] lowstate UDP sender -> {self._target[0]}:{self._target[1]}"
+        )
+        return True
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            msg = self._node.take_lowstate(0.2)
+            if msg is None:
+                continue
+            try:
+                data = pack_datagram(self.TOPIC, msg, self._sequence)
+                self._socket.sendto(data, self._target)
+            except (BlockingIOError, InterruptedError):
+                self.dropped += 1
+                continue
+            except Exception:
+                self.dropped += 1
+                if self._stop.is_set():
+                    break
+                continue
+            self._sequence = (self._sequence + 1) & 0xFFFFFFFF
+            self.sent += 1
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._node.lowstate_cond:
+            self._node.lowstate_cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
+
+
 class ZmqRos2Bridge:
     """Bridge between local ROS2 topics and remote ZMQ communication."""
 
@@ -428,6 +518,7 @@ class ZmqRos2Bridge:
         self.node: Optional[Ros2Bridge] = None
         self.spin_thread: Optional[threading.Thread] = None
         self.teleop_relay: Optional[TeleopPackedRelay] = None
+        self.lowstate_sender: Optional[LowstateUdpSender] = None
         self.wuji_cmd_sub: Optional[zmq.Socket] = None
         self.wuji = None
 
@@ -478,7 +569,9 @@ class ZmqRos2Bridge:
     def init_udp(self, target_ip: str) -> bool:
         try:
             self.udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            self.udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 18)
+            # A full wlan queue must drop a datagram, not stall the lowcmd loop.
+            self.udp_socket.setblocking(False)
             self.udp_target_addr = (target_ip, self.config.udp_state_port)
             print(
                 f"[Bridge] UDP state sender initialized, target: "
@@ -488,6 +581,20 @@ class ZmqRos2Bridge:
         except Exception as e:
             print(f"[Bridge] UDP init error: {e}")
             return False
+
+    def init_lowstate_udp(self, target_ip: str) -> bool:
+        if self.node is None:
+            return False
+        sender = LowstateUdpSender(self.node, target_ip, self.config.lowstate_udp_port)
+        if not sender.start():
+            return False
+        self.lowstate_sender = sender
+        return True
+
+    def _stop_lowstate_udp(self):
+        if self.lowstate_sender is not None:
+            self.lowstate_sender.stop()
+            self.lowstate_sender = None
 
     def init_wuji(self) -> bool:
         """Bind the Wuji command socket and start the hand driver thread."""
@@ -564,20 +671,15 @@ class ZmqRos2Bridge:
             print(f"[Bridge] ROS2 init error: {e}")
             return False
 
-    def send_udp_states(self, slot: float) -> None:
-        """Send the sample that belongs to this 100 Hz slot, one topic per datagram."""
+    def send_udp_hands(self, slot: float) -> None:
+        """Send Dex3 and Wuji state for this hand slot, one topic per datagram."""
         if not self.udp_socket or not self.udp_target_addr or self.node is None:
             return
-        topics = ["rt/lowstate"]
-        if self.config.enable_odometry:
-            topics.append("rt/odommodestate")
         if self.config.enable_dex3:
-            topics.append("rt/dex3/left/state")
-            topics.append("rt/dex3/right/state")
-        for topic in topics:
-            msg = self.node.message_at(topic, slot)
-            if msg is not None:
-                self._send_udp_topic(topic, msg)
+            for topic in ("rt/dex3/left/state", "rt/dex3/right/state"):
+                msg = self.node.message_at(topic, slot)
+                if msg is not None:
+                    self._send_udp_topic(topic, msg)
         if not self.config.enable_wuji or self.wuji is None:
             return
         for topic, side in _WUJI_STATE_TOPICS:
@@ -845,43 +947,50 @@ class ZmqRos2Bridge:
         rate_teleop = 0
         zmq_send_interval = 1.0 / 500.0
         last_zmq_send_time = 0.0
-        udp_interval = 1.0 / self.config.udp_rate
-        next_udp_slot = time.monotonic()
+        hand_interval = 1.0 / self.config.udp_rate
+        next_hand_slot = time.monotonic()
 
         # IDs of dex3 state we last published, to avoid resending unchanged frames
         last_left_hand_id = None
         last_right_hand_id = None
+        # Odometry is about 20 Hz at the source; each sample goes out once.
+        # Holding the object keeps its identity from being reused.
+        last_odom_zmq = None
+        last_odom_udp = None
 
         while self.running:
             loop_start = time.time()
 
-            # UDP serves the newest due 100 Hz slot and takes the sample that
-            # had arrived by that slot, not a message that landed afterward.
+            # lowstate has its own sender thread. Hands use the newest due
+            # slot and take the sample that had arrived by that slot.
             now = time.time()
             mono = time.monotonic()
-            if (
-                self.config.enable_udp_state
-                and self.udp_socket
-                and mono >= next_udp_slot
-            ):
-                missed = int((mono - next_udp_slot) / udp_interval)
-                slot = next_udp_slot + missed * udp_interval
-                next_udp_slot = slot + udp_interval
-                self.send_udp_states(slot)
+            if self.config.enable_udp_state and self.udp_socket:
+                if self.config.enable_odometry and self.node is not None:
+                    odometry = self.node.latest_message("rt/odommodestate")
+                    if odometry is not None and odometry is not last_odom_udp:
+                        self._send_udp_topic("rt/odommodestate", odometry)
+                        last_odom_udp = odometry
+                if mono >= next_hand_slot:
+                    missed = int((mono - next_hand_slot) / hand_interval)
+                    slot = next_hand_slot + missed * hand_interval
+                    next_hand_slot = slot + hand_interval
+                    self.send_udp_hands(slot)
 
-            # ZMQ rate-limited (500Hz) send for the cached state. Keep all ZMQ
-            # socket access on this thread; callback-thread publishing was part
-            # of the unsafe bridge optimization reverted by 9ceaff6.
+            # ZMQ rate-limited (500Hz) send for the cached lowstate. Keep all
+            # ZMQ socket access on this thread; callback-thread publishing was
+            # part of the unsafe bridge optimization reverted by 9ceaff6.
             if now - last_zmq_send_time >= zmq_send_interval:
                 last_zmq_send_time = now
                 if self.node is not None:
                     lowstate = self.node.latest_message("rt/lowstate")
                     if lowstate is not None:
                         self.publish_state_zmq("rt/lowstate", lowstate)
-                    if self.config.enable_odometry:
-                        odometry = self.node.latest_message("rt/odommodestate")
-                        if odometry is not None:
-                            self.publish_state_zmq("rt/odommodestate", odometry)
+            if self.config.enable_odometry and self.node is not None:
+                odometry = self.node.latest_message("rt/odommodestate")
+                if odometry is not None and odometry is not last_odom_zmq:
+                    self.publish_state_zmq("rt/odommodestate", odometry)
+                    last_odom_zmq = odometry
 
             # Hand state: send only on new frame (lower rate, identity by Python id())
             if self.node is not None:
@@ -926,6 +1035,8 @@ class ZmqRos2Bridge:
 
             # One-second rates for the console. Kept apart from the 5s log baselines.
             now = time.time()
+            if self.lowstate_sender is not None:
+                self.udp_tx_by_topic["rt/lowstate"] = self.lowstate_sender.sent
             if now - last_rate_time >= 1.0:
                 self._write_rate_file(
                     now - last_rate_time, rate_state, rate_udp, rate_cmd, rate_teleop
@@ -988,7 +1099,8 @@ class ZmqRos2Bridge:
                     f"teleop_rx: {teleop_rate:.0f}Hz, infer_token_tx: {token_rate:.0f}Hz | "
                     f"totals: state={state_total_text}, "
                     f"cmd={self.stats['cmd_rx']}, ros2={self.stats['ros2_writes']}, "
-                    f"teleop={teleop_total}, err={self.stats['errors']}"
+                    f"teleop={teleop_total}, err={self.stats['errors']}, "
+                    f"lowstate_drop={self.lowstate_sender.dropped if self.lowstate_sender else 0}"
                 )
                 last_stat_time = now
 
@@ -999,12 +1111,14 @@ class ZmqRos2Bridge:
     def stop(self):
         print("[Bridge] Stopping...")
         self.running = False
+        self._stop_lowstate_udp()
         self._close_wuji()
         if self.teleop_relay is not None:
             self.teleop_relay.stop()
             self.teleop_relay = None
 
     def cleanup(self):
+        self._stop_lowstate_udp()
         self._close_wuji()
         if self.teleop_relay is not None:
             self.teleop_relay.stop()
@@ -1067,6 +1181,8 @@ def main():
     parser.add_argument("--udp-target", type=str, default="", help="Target IP for UDP state")
     parser.add_argument("--udp-port", type=int, default=5562)
     parser.add_argument("--no-udp", action="store_true")
+    parser.add_argument("--udp-rate", type=float, default=100.0, help="UDP rate Hz for hand state")
+    parser.add_argument("--lowstate-udp-port", type=int, default=5563, help="UDP port for the dedicated lowstate stream")
     parser.add_argument(
         "--enable-wuji",
         action="store_true",
@@ -1110,6 +1226,8 @@ def main():
         verbose=args.verbose,
         enable_udp_state=not args.no_udp and bool(args.udp_target),
         udp_target_ip=args.udp_target,
+        udp_rate=args.udp_rate,
+        lowstate_udp_port=args.lowstate_udp_port,
         enable_odometry=not args.no_odometry,
         odometry_topic=args.odometry_topic,
         enable_wuji=args.enable_wuji,
@@ -1148,6 +1266,8 @@ def main():
                 f"[Bridge] UDP state transmission enabled to "
                 f"{config.udp_target_ip}:{config.udp_state_port}"
             )
+        if config.enable_udp_state and not bridge.init_lowstate_udp(config.udp_target_ip):
+            print("[Bridge] Warning: lowstate UDP init failed, continuing without it")
     if config.enable_wuji and not bridge.init_wuji():
         print("[Bridge] Warning: Wuji init failed, continuing without Wuji")
         config.enable_wuji = False

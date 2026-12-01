@@ -18,6 +18,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 
 #include "../localmotion_kplanner.hpp"  // For LocomotionMode enum
@@ -52,6 +53,12 @@ struct CommandMessage {
   bool infer_execute = false;      ///< Run the decoder on the latest token.
   bool has_infer_freeze = false;   ///< True when this message carried infer_freeze.
   bool infer_freeze = false;       ///< Keep the decoder on the last token instead of the latest.
+  bool has_maintenance_seq = false;
+  uint32_t maintenance_seq = 0;    ///< Changes once per operator maintenance click.
+  bool has_low_torque = false;
+  int low_torque = 0;              ///< 1 enter, 0 exit, used when maintenance_action is 0.
+  bool has_maintenance_action = false;
+  int maintenance_action = 0;      ///< MaintenanceMode::Action, 1..6.
   /// Optional absolute heading override (radians).  When set, the value is
   /// written directly into HeadingState.delta_heading.
   std::optional<double> delta_heading;

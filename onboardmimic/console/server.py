@@ -297,8 +297,21 @@ class Console:
             if result.returncode: raise RuntimeError('无法停止桥接：'+result.stderr.strip())
             if error: raise error
             return self.status()
+        if action == 'set_boot_pose':
+            pose = x.get('boot_pose')
+            if pose not in ('stand', 'squat'):
+                raise ValueError('起始姿态只能是站姿或蹲姿')
+            self.backend.command(action, {'boot_pose': pose})
+            return self.status()
+        if action == 'maintenance':
+            self.backend.command(action, {
+                'maintenance_action': x.get('maintenance_action'),
+                'low_torque': x.get('low_torque', 0)})
+            return self.status()
         if action in ('prepare_pose','start_policy'):
             if not self.status()['setup_ready']: raise ValueError('请先连接控制服务')
+            if action == 'prepare_pose':
+                return self.backend.command(action, timeout=8)
         else: raise ValueError('未知操作')
         return self.backend.command(action)
 

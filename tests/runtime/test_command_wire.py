@@ -35,6 +35,19 @@ class CommandWireTest(unittest.TestCase):
         payload = message[len(b'command') + HEADER_SIZE:]
         self.assertEqual(payload, bytes([1, 0, 1, 1, 1, 1]))
 
+    def test_maintenance_fields_are_optional_suffix(self):
+        import struct
+        message = build_command_message(
+            False, False, True, low_torque=1, maintenance_action=6, maintenance_seq=7)
+        self.assertEqual(
+            header_fields(message),
+            ['start', 'stop', 'planner', 'low_torque', 'maintenance_action', 'maintenance_seq'])
+        payload = message[len(b'command') + HEADER_SIZE:]
+        self.assertEqual(payload[:3], bytes([0, 0, 1]))
+        self.assertEqual(payload[3], 1)
+        self.assertEqual(payload[4], 6)
+        self.assertEqual(struct.unpack_from('<I', payload, 5)[0], 7)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -38,6 +38,9 @@ def build_command_message(
     infer: bool | None = None,
     infer_execute: bool | None = None,
     infer_freeze: bool | None = None,
+    low_torque: int | None = None,
+    maintenance_action: int | None = None,
+    maintenance_seq: int | None = None,
 ) -> bytes:
     """
     Assemble a 'command' topic message:
@@ -49,6 +52,9 @@ def build_command_message(
       - infer: u8 (optional; omitted leaves the controller's infer level unchanged)
       - infer_execute: u8 (optional; omitted leaves decoder execution unchanged)
       - infer_freeze: u8 (optional; 1 keeps the decoder on its last token)
+      - low_torque: u8 (optional; 1 enter, 0 exit)
+      - maintenance_action: u8 (optional; 1..6)
+      - maintenance_seq: u32 (optional; one new value per click)
     Returns: bytes ready to send via socket.send()
     """
     fields = [
@@ -82,6 +88,15 @@ def build_command_message(
     if infer_freeze is not None:
         fields.append({"name": "infer_freeze", "dtype": "u8", "shape": [1]})
         payload += struct.pack("B", 1 if infer_freeze else 0)
+    if low_torque is not None:
+        fields.append({"name": "low_torque", "dtype": "u8", "shape": [1]})
+        payload += struct.pack("B", 1 if int(low_torque) else 0)
+    if maintenance_action is not None:
+        fields.append({"name": "maintenance_action", "dtype": "u8", "shape": [1]})
+        payload += struct.pack("B", int(maintenance_action) & 0xFF)
+    if maintenance_seq is not None:
+        fields.append({"name": "maintenance_seq", "dtype": "u32", "shape": [1]})
+        payload += struct.pack("<I", int(maintenance_seq) & 0xFFFFFFFF)
 
     header = _build_header(fields, version=1, count=1)
 

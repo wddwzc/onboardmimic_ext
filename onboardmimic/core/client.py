@@ -22,13 +22,13 @@ class OnboardClient:
         self.generation = 0
         self.lock = threading.Lock()
 
-    def call(self, path, data=None):
+    def call(self, path, data=None, timeout=None):
         payload = None if data is None else json.dumps(data, allow_nan=False).encode()
         request = Request(self.url + path, data=payload,
                           headers={'Authorization': 'Bearer ' + self.token,
                                    'Content-Type': 'application/json'})
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
                 return json.load(response)
         except HTTPError as e:
             try:
@@ -40,7 +40,7 @@ class OnboardClient:
     def status(self):
         return self.call('/api/controller')
 
-    def command(self, action):
+    def command(self, action, extra=None, timeout=None):
         # An emergency stop never waits behind an in-flight movement request.
         if action == 'estop':
             self.generation += 1
@@ -51,8 +51,11 @@ class OnboardClient:
             if generation != self.generation:
                 raise RuntimeError('请求已被急停取消')
             self.seq += 1
-            return self.call('/api/controller', {'action': action, 'client': self.client,
-                                           'seq': self.seq, 'epoch': s['epoch'], 'ticket': s['ticket']})
+            body = {'action': action, 'client': self.client,
+                    'seq': self.seq, 'epoch': s['epoch'], 'ticket': s['ticket']}
+            if isinstance(extra, dict):
+                body.update(extra)
+            return self.call('/api/controller', body, timeout=timeout)
 
     def control(self, command):
         with self.lock:

@@ -189,7 +189,7 @@ class ConsoleTest(unittest.TestCase):
   self.assertTrue(self.c.status()['prepare_available'])
   self.backend.command.return_value={'ok':True}
   self.post('/api/controller',{'action':'prepare_pose'}).close()
-  self.backend.command.assert_called_once_with('prepare_pose')
+  self.backend.command.assert_called_once_with('prepare_pose', timeout=8)
  def test_replaced_bridge_does_not_reuse_previous_success(self):
   self.unit_states(pid=456)
   self.c.connect_status.write_text(json.dumps({'phase':'ready','bridge_pid':123}))

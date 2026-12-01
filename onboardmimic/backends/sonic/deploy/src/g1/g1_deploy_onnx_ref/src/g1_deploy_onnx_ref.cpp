@@ -104,6 +104,7 @@
 // Robot parameters
 #include "../include/robot_parameters.hpp"
 #include "../include/policy_parameters.hpp"
+#include "../include/maintenance_mode.hpp"
 
 // Input interface and input handlers
 #include "../include/input_interface/keyboard_handler.hpp"
@@ -1029,6 +1030,8 @@ class G1Deploy {
     std::array<float, G1_NUM_MOTOR> held_targets_before_control_{};
     bool validate_first_policy_command_ = false;
     std::size_t startup_blend_ticks_remaining_ = 0;
+    std::size_t startup_blend_total_ticks_ =
+        control_start_safety::kStartupBlendTicks;
     std::unique_ptr<ZmqTokenSubscriber> token_subscriber_;
     bool infer_mode_active_ = false;
     bool infer_executing_ = false;
@@ -1039,6 +1042,7 @@ class G1Deploy {
     bool infer_continuity_rejected_ = false;
     double token_hz_ = 0.0;
     std::array<float, G1_NUM_MOTOR> infer_hold_targets_{};
+    MaintenanceMode maintenance_;
     std::string infer_stop_reason_;
     int infer_reject_motor_ = -1;
     double infer_reject_delta_ = 0.0;
@@ -3819,8 +3823,13 @@ class G1Deploy {
       create_ros2 = (output_type == "ros2" || output_type == "all");
 #endif
 
+      LoadLowTorqueConfig();
       if (create_zmq) {
         auto zmq_handler = std::make_unique<ZMQOutputHandler>(*state_logger_, zmq_out_port, zmq_out_topic);
+        zmq_handler->SetLowTorqueStatus([this] { return maintenance_.low_torque_status(); });
+        zmq_handler->SetMaintenanceStatus([this] {
+          return ZMQOutputHandler::MaintenanceStatus{maintenance_.phase(), maintenance_.reason()};
+        });
         std::cout << "Initialized ZMQ output interface" << std::endl;
         // Publish robot config so subscribers can receive it before control loop starts
         zmq_handler->publish_config();
@@ -4088,6 +4097,183 @@ class G1Deploy {
      * @return True once a valid, fault-free LowState is available; false if
      *         the robot is not yet safe to command.
      */
+    void LoadLowTorqueConfig() {
+      const char* paths[] = {
+        "configs/sonic_low_torque_idle.yaml",
+        "gear_sonic_deploy/configs/sonic_low_torque_idle.yaml",
+      };
+      std::string error = "未加载低扭站立配置";
+      bool loaded = false;
+      for (const char* path : paths) {
+        if (maintenance_.LoadOffsets(path, error)) {
+          const auto& offsets = maintenance_.offsets();
+          std::cout << "[SONIC] Low-torque Idle config " << path
+                    << " knee " << offsets[LowTorqueIdle::kLeftKnee]
+                    << " waist_pitch " << offsets[LowTorqueIdle::kWaistPitch]
+                    << " ankles [" << offsets[LowTorqueIdle::kAnkles[0]] << ", "
+                    << offsets[LowTorqueIdle::kAnkles[1]] << ", "
+                    << offsets[LowTorqueIdle::kAnkles[2]] << ", "
+                    << offsets[LowTorqueIdle::kAnkles[3]]
+                    << "] rad." << std::endl;
+          loaded = true;
+          break;
+        }
+      }
+      if (!loaded) std::cout << "[SONIC] Low-torque Idle unavailable: " << error << std::endl;
+      LoadMaintenancePoses();
+      LoadMaintenanceTracks();
+      LoadMaintenanceGains();
+      LoadMaintenanceBoot();
+    }
+
+    void LoadMaintenanceGains() {
+      const char* paths[] = {
+        "configs/maintenance_gains.yaml",
+        "gear_sonic_deploy/configs/maintenance_gains.yaml",
+      };
+      std::string error = "未加载维护刚度配置";
+      for (const char* path : paths) {
+        if (maintenance_.LoadGains(path, error)) {
+          std::cout << "[Maintenance] Gains " << path
+                    << " hip_pitch " << maintenance_.Kp(0)
+                    << " knee " << maintenance_.Kp(3)
+                    << " ankle_pitch " << maintenance_.Kp(4)
+                    << " waist_pitch " << maintenance_.Kp(14) << std::endl;
+          return;
+        }
+      }
+      std::cout << "[Maintenance] Using SONIC gains for squat and rise: " << error << std::endl;
+    }
+
+    void LoadMaintenancePoses() {
+      const char* paths[] = {
+        "configs/maintenance_poses.yaml",
+        "gear_sonic_deploy/configs/maintenance_poses.yaml",
+      };
+      std::string error = "未加载蹲姿模板";
+      for (const char* path : paths) {
+        if (maintenance_.LoadPoses(path, error)) {
+          std::cout << "[Maintenance] Pose templates " << path << std::endl;
+          return;
+        }
+      }
+      std::cout << "[Maintenance] Squat and rise stay disabled: " << error << std::endl;
+    }
+
+    void LoadMaintenanceBoot() {
+      const char* paths[] = {
+        "configs/maintenance_boot.yaml",
+        "gear_sonic_deploy/configs/maintenance_boot.yaml",
+      };
+      std::string error = "未找到起始姿态配置";
+      for (const char* path : paths) {
+        if (maintenance_.LoadBootPose(path, error)) {
+          std::cout << "[Maintenance] Boot pose "
+                    << (maintenance_.boot_squat_requested() ? "squat" : "stand")
+                    << " from " << path << std::endl;
+          return;
+        }
+      }
+      std::cout << "[Maintenance] Boot pose stand (" << error << ")." << std::endl;
+    }
+
+    void LoadMaintenanceTracks() {
+      const char* paths[] = {
+        "configs/maintenance_fold.csv",
+        "gear_sonic_deploy/configs/maintenance_fold.csv",
+      };
+      std::string error = "未加载下蹲轨迹";
+      for (const char* path : paths) {
+        if (maintenance_.LoadTracks(path, error)) {
+          std::cout << "[Maintenance] Fold trajectory " << path
+                    << " fold " << maintenance_.fold_duration()
+                    << " s, prepare " << maintenance_.prepare_duration()
+                    << " s, rise " << maintenance_.rise_duration() << " s." << std::endl;
+          return;
+        }
+      }
+      std::cout << "[Maintenance] Squat trajectory disabled: " << error << std::endl;
+    }
+
+    void DrainMaintenanceRequest() {
+      int low_torque = 0;
+      int action = 0;
+      if (!input_interface_ || !input_interface_->TakeMaintenanceCommand(low_torque, action)) return;
+      if (action >= 1 && action <= 6) {
+        maintenance_.Request(static_cast<MaintenanceMode::Action>(action));
+      } else if (low_torque > 0) {
+        maintenance_.Request(MaintenanceMode::Action::EnterLow);
+      } else {
+        maintenance_.Request(MaintenanceMode::Action::ExitLow);
+      }
+    }
+
+    bool JointsStillForLowTorque() const {
+      const auto state = used_low_state_data_.data;
+      if (!state || static_cast<int>(state->motor_state().size()) < G1_NUM_MOTOR) return false;
+      for (int i = 0; i < G1_NUM_MOTOR; ++i) {
+        if (std::abs(state->motor_state()[i].dq()) > 0.35) return false;
+      }
+      return true;
+    }
+
+    bool TeleopPlannerIdle(const std::shared_ptr<const MotionSequence>& motion, int frame,
+                           std::string& why) const {
+      if (!motion || motion.get() != planner_motion_.get()) {
+        why = "请先回到默认站姿";
+        return false;
+      }
+      if (!operator_state.play) {
+        why = "Planner 尚未运行";
+        return false;
+      }
+      if (!is_using_encoder_ || motion->GetEncodeMode() != 0) {
+        why = "请先回到默认站姿";
+        return false;
+      }
+      if (has_upper_body_data_ || has_vr_3point_data_ || has_vr_5point_data_) {
+        why = "仍有遥操输入";
+        return false;
+      }
+      const auto movement = movement_state_buffer_.GetDataWithTime().data;
+      const bool idle = movement &&
+          movement->locomotion_mode == static_cast<int>(LocomotionMode::IDLE) &&
+          std::all_of(movement->movement_direction.begin(), movement->movement_direction.end(),
+                      [](double value) { return std::abs(value) < 1e-6; });
+      if (!idle) {
+        why = "请将摇杆回中并保持站立";
+        return false;
+      }
+      if (motion->timesteps <= 0 || frame + 1 < motion->timesteps) {
+        why = "等待 Planner 站稳";
+        return false;
+      }
+      return true;
+    }
+
+    void UpdateLowTorque(const std::shared_ptr<const MotionSequence>& motion, int frame) {
+      MaintenanceMode::Input pose;
+      pose.control_started = program_state_ == ProgramState::CONTROL;
+      pose.mode = infer_mode_active_ ? 1 : 0;
+      pose.joints_still = JointsStillForLowTorque();
+      pose.token_smoothing = token_smoother_.active();
+      pose.vla_accepted = infer_executing_;
+      pose.paused = infer_frozen_;
+      pose.dt = control_dt_;
+      if (pose.mode == 0) {
+        std::string why;
+        pose.planner_idle = TeleopPlannerIdle(motion, frame, why);
+        if (!pose.planner_idle) pose.planner_block = why;
+      }
+      DrainMaintenanceRequest();
+      const auto state = used_low_state_data_.data;
+      if (state && static_cast<int>(state->motor_state().size()) >= G1_NUM_MOTOR) {
+        pose.q_valid = true;
+        for (int i = 0; i < G1_NUM_MOTOR; ++i) pose.q[i] = state->motor_state()[i].q();
+      }
+      maintenance_.Step(pose);
+    }
+
     bool InitControl() {
       auto low_state_data = low_state_buffer_.GetDataWithTime();
       const std::shared_ptr<const LowState_> ls = low_state_data.data;
@@ -4119,6 +4305,27 @@ class G1Deploy {
           std::cout << std::endl;
         }
         return false;
+      }
+
+      std::array<double, G1_NUM_MOTOR> measured_q{};
+      std::array<double, G1_NUM_MOTOR> measured_dq{};
+      for (int i = 0; i < G1_NUM_MOTOR; ++i) {
+        measured_q[i] = ls->motor_state()[i].q();
+        measured_dq[i] = ls->motor_state()[i].dq();
+      }
+      if (!maintenance_.boot_decided()) maintenance_.SelectBoot(measured_q);
+      if (!maintenance_.UsesStandInit()) {
+        DrainMaintenanceRequest();
+        MotorCommand held;
+        const bool enter_control = maintenance_.BootCommand(
+            measured_q, measured_dq, control_dt_, held);
+        motor_command_buffer_.SetData(held);
+        if (enter_control) {
+          operator_state.start = true;
+          program_state_ = ProgramState::CONTROL;
+          std::cout << "Init Done (maintenance pose)" << std::endl;
+        }
+        return true;
       }
 
       MotorCommand motor_command_tmp;
@@ -4630,6 +4837,13 @@ class G1Deploy {
         motor_command_tmp.kd.at(i) = kds[i];
         motor_command_tmp.dq_target.at(i) = 0.0;
       }
+      // Squat, relax, and rise own the motors. last_action stays the decoder
+      // action so the policy history is unchanged.
+      if (maintenance_.OwnsCommand()) {
+        motor_command_buffer_.SetData(maintenance_.Command());
+        committed_token_ = decoder_token_;
+        return true;
+      }
       if (direct_upper_body_control_ && has_upper_body_data_) {
         for (size_t i = 0; i < upper_body_joint_isaaclab_order_in_mujoco_index.size(); ++i) {
           if (!ShouldOverrideUpperBodyIndex(i)) {
@@ -4682,27 +4896,88 @@ class G1Deploy {
       }
 
       if (validate_first_policy_command_) {
-        const auto continuity =
-            control_start_safety::CheckFirstCommandContinuity(
-                held_targets_before_control_,
-                motor_command_tmp.q_target);
-        if (!continuity.valid) {
+        // 1.5 rad is the step the original one-second blend was sized for.
+        // A finite first target past that is approached more slowly instead
+        // of exiting: exiting drops the robot onto damping. Anything past
+        // 3 rad, or any non-finite value, still stops.
+        constexpr double kMaxRecoverableFirstCommandDeltaRad = 3.0;
+        double max_delta = 0.0;
+        std::size_t max_index = 0;
+        bool finite = true;
+        for (std::size_t i = 0; i < G1_NUM_MOTOR; ++i) {
+          const double held =
+              static_cast<double>(held_targets_before_control_[i]);
+          const double target =
+              static_cast<double>(motor_command_tmp.q_target[i]);
+          if (!control_start_safety::IsFinite(held) ||
+              !control_start_safety::IsFinite(target)) {
+            finite = false;
+            max_index = i;
+            max_delta = target - held;
+            break;
+          }
+          const double signed_delta = target - held;
+          const double delta =
+              signed_delta < 0.0 ? -signed_delta : signed_delta;
+          if (delta > max_delta) {
+            max_delta = delta;
+            max_index = i;
+          }
+        }
+        double measured = 0.0;
+        bool measured_ok = false;
+        if (used_low_state_data_.data && max_index < G1_NUM_MOTOR) {
+          measured = static_cast<double>(
+              used_low_state_data_.data->motor_state()[max_index].q());
+          measured_ok = control_start_safety::IsFinite(measured);
+        }
+        validate_first_policy_command_ = false;
+        if (!finite || max_delta > kMaxRecoverableFirstCommandDeltaRad) {
           std::cerr
               << "✗ Error: first policy command failed startup continuity gate: "
-              << "motor=" << continuity.motor_index
-              << " delta=" << continuity.delta_rad
-              << " rad (limit "
-              << control_start_safety::kMaxFirstCommandDeltaRad
-              << " rad). Held command remains active; stopping safely."
+              << "motor=" << max_index
+              << " delta=" << max_delta
+              << " rad (recoverable limit "
+              << kMaxRecoverableFirstCommandDeltaRad
+              << " rad)"
+              << " held=" << held_targets_before_control_[max_index]
+              << " target=" << motor_command_tmp.q_target[max_index];
+          if (measured_ok) {
+            std::cerr << " measured=" << measured;
+          }
+          std::cerr
+              << ". Held command remains active; stopping safely."
               << std::endl;
           return false;
         }
-        validate_first_policy_command_ = false;
-        std::cout
-            << "[ControlStart] First policy command passed "
-            << control_start_safety::kMaxFirstCommandDeltaRad
-            << " rad hard continuity gate"
-            << std::endl;
+        if (max_delta > control_start_safety::kMaxFirstCommandDeltaRad) {
+          const double needed =
+              max_delta / control_start_safety::kMaxFirstCommandDeltaRad *
+              static_cast<double>(control_start_safety::kStartupBlendTicks);
+          std::size_t ticks = static_cast<std::size_t>(std::ceil(needed));
+          if (ticks < control_start_safety::kStartupBlendTicks) {
+            ticks = control_start_safety::kStartupBlendTicks;
+          }
+          startup_blend_total_ticks_ = ticks;
+          startup_blend_ticks_remaining_ = ticks;
+          std::cerr
+              << "[ControlStart] First policy target exceeds "
+              << control_start_safety::kMaxFirstCommandDeltaRad
+              << " rad; extending the held-pose blend. motor=" << max_index
+              << " delta=" << max_delta
+              << " held=" << held_targets_before_control_[max_index]
+              << " target=" << motor_command_tmp.q_target[max_index];
+          if (measured_ok) {
+            std::cerr << " measured=" << measured;
+          }
+          std::cerr << " blend_ticks=" << ticks << std::endl;
+        } else {
+          std::cout
+              << "[ControlStart] First policy command passed "
+              << control_start_safety::kMaxFirstCommandDeltaRad
+              << " rad hard continuity gate"
+              << std::endl;
+        }
       }
 
       if (!ApplyLeftShoulderBackOffset(motor_command_tmp)) {
@@ -4721,12 +4996,13 @@ class G1Deploy {
         // that the command actually sent starts at the held pose and reaches
         // the live target on the final tick.
         const std::size_t completed_ticks =
-            control_start_safety::kStartupBlendTicks -
+            startup_blend_total_ticks_ -
             startup_blend_ticks_remaining_ + 1;
         const auto blend = control_start_safety::BlendCommandFromHeld(
             held_targets_before_control_,
             motor_command_tmp.q_target,
-            completed_ticks);
+            completed_ticks,
+            startup_blend_total_ticks_);
         if (!blend.valid) {
           std::cerr
               << "✗ Error: invalid startup command blend at motor="
@@ -4741,10 +5017,10 @@ class G1Deploy {
         UpdateLastActionFromMotorCommand(motor_command_tmp);
 
         if (startup_blend_ticks_remaining_ ==
-            control_start_safety::kStartupBlendTicks) {
+            startup_blend_total_ticks_) {
           std::cout
               << "[ControlStart] Bumpless policy handoff active for "
-              << control_start_safety::kStartupBlendTicks
+              << startup_blend_total_ticks_
               << " ticks (held target -> live policy target)"
               << std::endl;
         }
@@ -4771,6 +5047,7 @@ class G1Deploy {
         return false;
       }
 
+      maintenance_.ApplyLowTorque(motor_command_tmp.q_target);
       motor_command_buffer_.SetData(motor_command_tmp);
       committed_token_ = decoder_token_;
       return true;
@@ -5544,6 +5821,8 @@ class G1Deploy {
       }
       held_targets_before_control_ = held_command->q_target;
       validate_first_policy_command_ = true;
+      startup_blend_total_ticks_ =
+          control_start_safety::kStartupBlendTicks;
       startup_blend_ticks_remaining_ =
           control_start_safety::kStartupBlendTicks;
       {
@@ -5561,6 +5840,7 @@ class G1Deploy {
       if (held) {
         held_targets_before_control_ = held->q_target;
         startup_blend_ticks_remaining_ = control_start_safety::kStartupBlendTicks;
+        startup_blend_total_ticks_ = control_start_safety::kStartupBlendTicks;
       } else {
         startup_blend_ticks_remaining_ = 0;
       }
@@ -5581,6 +5861,7 @@ class G1Deploy {
         }
       }
       held_targets_before_control_ = infer_hold_targets_;
+      startup_blend_total_ticks_ = control_start_safety::kStartupBlendTicks;
       startup_blend_ticks_remaining_ = control_start_safety::kStartupBlendTicks;
       infer_validate_first_command_ = true;
     }
@@ -5612,6 +5893,7 @@ class G1Deploy {
         if (infer_mode_active_) {
           const auto held = motor_command_buffer_.GetDataWithTime().data;
           if (held) held_targets_before_control_ = held->q_target;
+          startup_blend_total_ticks_ = control_start_safety::kStartupBlendTicks;
           startup_blend_ticks_remaining_ = control_start_safety::kStartupBlendTicks;
           infer_mode_active_ = false;
           infer_executing_ = false;
@@ -5644,6 +5926,22 @@ class G1Deploy {
         infer_execute_suppress_ = false;
         infer_validate_first_command_ = false;
         SetInferStop("");
+        return;
+      }
+
+      if (maintenance_.BlocksInference()) {
+        if (infer_executing_) {
+          BeginPlannerHold();
+          infer_executing_ = false;
+          infer_frozen_ = false;
+          std::cout << "[Infer] stopped: maintenance owns the motors" << std::endl;
+        } else {
+          static int maintenance_infer_report = 0;
+          if (maintenance_infer_report++ % 50 == 0) {
+            std::cout << "[Infer] refused: exit maintenance mode first" << std::endl;
+          }
+        }
+        infer_execute_suppress_ = true;
         return;
       }
 
@@ -5915,6 +6213,7 @@ class G1Deploy {
           AnnotateInfer();
 
           auto obs_end_time = std::chrono::steady_clock::now();
+          UpdateLowTorque(current_motion_copy, current_frame_copy);
 
           if (!CreatePolicyCommand()) {
             if (infer_continuity_rejected_) {

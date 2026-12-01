@@ -8,6 +8,7 @@ body{margin:0;overscroll-behavior:none}main{min-width:0;max-width:1100px;padding
 .mobile .platform-field{display:flex;align-items:center;gap:6px;width:auto}
 .mobile .platform-field>span{font-size:11px;white-space:nowrap}.mobile .platform-field select{width:84px;min-height:34px}
 @media(max-width:600px){.mobile .language-picker{padding:3px 5px;gap:4px}.mobile #language{font-size:12px;padding:5px;min-height:34px}.mobile .danger{font-size:12px;padding:6px 8px}.mobile .header-actions{gap:5px}}
+.mobile .maintenance{margin-bottom:8px;padding-bottom:8px;gap:7px}.mobile .maintenance select,.mobile .maintenance-actions button{min-height:40px;font-size:13px;padding:7px 12px}.mobile .maint-hint{font-size:11px}
 .mobile[data-controller-state=active] .startup .steps,.mobile[data-controller-state=active] .startup p{display:none}
 
 @media(max-width:600px) and (orientation:portrait){

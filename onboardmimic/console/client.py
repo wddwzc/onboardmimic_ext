@@ -22,11 +22,13 @@ class OnboardBackend:
                         telemetry={'fresh':False},
                         workflow_error='机载连接未就绪：'+str(exc))
 
-    def command(self, action):
+    def command(self, action, extra=None, timeout=None):
         # Estop must still be attempted when status is unavailable.
         if action != 'estop' and self.status()['mode'] != 'onboard_real':
             raise RuntimeError('机载接口未就绪，未发送运动请求')
-        return self.client.command(action)
+        if extra is None and timeout is None:
+            return self.client.command(action)
+        return self.client.command(action, extra, timeout=timeout)
 
     def control(self, command):
         if (self.expected_robot or self.expected_backend) and not command.get("stop"):

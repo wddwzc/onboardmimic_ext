@@ -1,0 +1,7 @@
+# Rollback of the heel-loading low-torque stand. Not loaded at startup.
+# Swap this file over sonic_low_torque_idle.yaml to restore it.
+# Positive knee flexes the knee. Negative waist pitch leans the torso backward.
+# Ankles are left pitch, left roll, right pitch, right roll.
+knee_offset_rad: 0.12
+waist_pitch_offset_rad: -0.08
+ankle_target_offsets_rad: [0.24, 0.06, 0.24, -0.06]

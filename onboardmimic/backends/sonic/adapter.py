@@ -19,6 +19,32 @@ JOINT_NAMES = (
 CONTINUITY_LIMIT_RAD = 1.5
 
 
+def _status_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _status_text(value):
+    return value if isinstance(value, str) else ''
+
+
+BOOT_CONFIG = DEPLOY/'configs'/'maintenance_boot.yaml'
+
+
+def parse_boot_pose(text):
+    for raw in str(text).splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line.startswith('boot_pose:'):
+            continue
+        value = line.split(':', 1)[1].strip()
+        if value in ('stand', 'squat'):
+            return value
+        raise ValueError('起始姿态只能是 stand 或 squat')
+    return 'stand'
+
+
 def infer_stop_detail(value):
     reason = value.get('infer_stop_reason') or ''
     if reason == 'token_rate':
@@ -108,7 +134,33 @@ class SonicBackend(S0Backend):
         return dict(mode=mode, playing=True if infer else value.get('play') is True,
                     token_hz=token_hz, infer_executing=value.get('infer_executing') is True,
                     infer_settled=value.get('infer_settled') is True,
-                    infer_stop_detail=infer_stop_detail(value))
+                    infer_stop_detail=infer_stop_detail(value),
+                    low_torque=_status_int(value.get('low_torque')),
+                    low_torque_ready=bool(value.get('low_torque_ready')),
+                    low_torque_reason=_status_text(value.get('low_torque_reason')),
+                    maintenance_phase=_status_int(value.get('maintenance_phase')),
+                    maintenance_reason=_status_text(value.get('maintenance_reason')))
+
+    def boot_pose(self):
+        try:
+            return parse_boot_pose(BOOT_CONFIG.read_text())
+        except (OSError, ValueError):
+            return 'stand'
+
+    def write_boot_pose(self, pose):
+        if pose not in ('stand', 'squat'):
+            raise ValueError('起始姿态只能是 stand 或 squat')
+        BOOT_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        temporary = BOOT_CONFIG.with_suffix('.yaml.tmp')
+        temporary.write_text('boot_pose: %s\n' % pose)
+        temporary.replace(BOOT_CONFIG)
+        return pose
+
+    def stand_boot_block(self):
+        if self.boot_pose() == 'squat':
+            return ''
+        from onboardmimic.robots.unitree_g1.boot_height import read_stand_block
+        return read_stand_block()
 
     def transport(self, gateway, robot):
         from .transport import Transport

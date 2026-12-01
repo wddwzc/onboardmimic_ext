@@ -49,7 +49,7 @@ stop_previous
 # its own domain ("Precondition Not Met") and the bridge exits. Release stays
 # with the console's connect step, matching start_robot_bridge.sh.
 # UDP state goes to network.pc_ip.
-args=(python -u bridge.py --enable-control --no-release-mode --state-port "$STATE_PORT" --cmd-port "$CMD_PORT" --udp-port "$UDP_PORT")
+args=(python -u bridge.py --enable-control --no-release-mode --state-port "$STATE_PORT" --cmd-port "$CMD_PORT" --udp-port "$UDP_PORT" --lowstate-udp-port "$LOWSTATE_UDP_PORT")
 if [[ -n "$PC_IP" ]]; then
     args+=(--udp-target "$PC_IP")
 fi

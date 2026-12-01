@@ -8,6 +8,37 @@ import secrets
 import time
 from .gateway import Gateway, PlannerLease
 
+MAINTENANCE_ACTIONS = (1, 2, 3, 4, 5, 6)
+MAINTENANCE_BUSY = (1, 3, 4, 6, 8, 9)
+
+
+def _as_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def maintenance_controls(active, phase, low_torque, ready):
+    """Button enablement for the maintenance panel. Phase numbers match MaintenanceMode."""
+    phase = _as_int(phase)
+    low = _as_int(low_torque)
+    busy = phase in MAINTENANCE_BUSY
+    if phase == 5:
+        low_action, low_label = 6, '站起'
+    elif phase == 2 or low in (1, 2, 3):
+        low_action, low_label = 2, '低扭站立'
+    else:
+        low_action, low_label = 1, '低扭站立'
+    return dict(
+        maintenance_low_enabled=bool(active) and not busy and ((phase == 0 and bool(ready)) or phase in (2, 5)),
+        maintenance_low_action=low_action,
+        maintenance_low_label=low_label,
+        maintenance_squat_enabled=bool(active) and phase in (2, 7),
+        maintenance_squat_action=5 if phase == 7 else 3,
+        maintenance_relax_enabled=bool(active) and phase == 5,
+        maintenance_relax_action=4)
+
 
 class Lifecycle(Gateway):
     def __init__(self, baseline, launch, read_log, guard, physical=False, clock=time.monotonic, *, robot, backend, require_continuity=True):
@@ -34,6 +65,10 @@ class Lifecycle(Gateway):
         self.token_hz = 0.0
         self.infer_settled = False
         self.infer_execute_since = None
+        self.maintenance_burst = None
+        self.maintenance_seq = 0
+        self.maintenance_hint = ''
+        self.maintenance_hint_until = 0.
 
     def ingest(self, topic, value):
         with self.lock:
@@ -43,6 +78,10 @@ class Lifecycle(Gateway):
                 self.policy_feedback = (self.clock(), normalized)
                 self.token_hz = float(normalized.get('token_hz') or 0.0)
                 self.infer_settled = bool(normalized.get('infer_settled'))
+                hint = normalized.get('maintenance_reason') or normalized.get('low_torque_reason') or ''
+                if hint:
+                    self.maintenance_hint = str(hint)
+                    self.maintenance_hint_until = self.clock() + 2.0
             if topic in self.robot.state_topics:
                 self.latest[topic] = (self.clock(), value)
 
@@ -89,8 +128,13 @@ class Lifecycle(Gateway):
             if not self.robot.safe(t):
                 self.halt('真实状态/IMU失效、关节故障或超速，已终止控制进程')
                 return
-            progress = self.backend.progress(self.read_log())
-            if self.phase in ('loading', 'preparing', 'prepared') and progress.armed:
+            text = self.read_log()
+            progress = self.backend.progress(text)
+            if (self.phase in ('loading', 'preparing', 'prepared')
+                    and 'Init Done (maintenance pose)' in text):
+                self.phase = 'active'
+                self.start_pending = False
+            elif self.phase in ('loading', 'preparing', 'prepared') and progress.armed:
                 self.halt('检测到未请求的策略接管')
                 return
             if self.phase in ('loading', 'preparing'):
@@ -146,7 +190,7 @@ class Lifecycle(Gateway):
                         token_hz=self.token_hz, infer_executing=self.input_mode == 'infer' and self.infer_executing,
                         infer_frozen=self.input_mode == 'infer' and self.infer_executing and self.infer_frozen,
                         infer_settled=self.infer_settled,
-                        infer_enter_available=self.phase == 'active' and not self.mode_pending and self.input_mode == 'planner' and self.token_hz >= 20 and self.stationary(t),
+                        infer_enter_available=self.phase == 'active' and not self.mode_pending and self.input_mode == 'planner' and self.token_hz >= 20 and self.stationary(t) and not self.maintenance_blocks_mode(),
                         telemetry={k: v for k, v in t.items() if k not in ('q', 'dq')},
                         epoch=self.epoch, ticket=self.ticket(), ticket_ttl_ms=250,
                         lease_remaining_ms=max(0, round((self.lease.deadline-self.clock())*1000)))
@@ -160,7 +204,27 @@ class Lifecycle(Gateway):
                     value[key] = False
             value['planner_control_allowed'] &= 'planner' in self.backend.capabilities
             value['input_mode_switch_available'] &= 'pose' in self.backend.capabilities
+            feedback = self.policy_feedback[1] if self.policy_feedback else {}
+            phase = _as_int(feedback.get('maintenance_phase'))
+            low = _as_int(feedback.get('low_torque'))
+            ready = bool(feedback.get('low_torque_ready'))
+            value.update(maintenance_controls(self.phase == 'active' and self.alive(), phase, low, ready))
+            value['maintenance_phase'] = phase
+            value['low_torque'] = low
+            value['low_torque_ready'] = ready
+            value['maintenance_reason'] = str(feedback.get('maintenance_reason') or '')
+            value['low_torque_reason'] = str(feedback.get('low_torque_reason') or '')
+            live = value['maintenance_reason'] or value['low_torque_reason']
+            value['maintenance_hint'] = live or (self.maintenance_hint if self.clock() < self.maintenance_hint_until else '')
+            value['boot_pose'] = self.backend.boot_pose() if hasattr(self.backend, 'boot_pose') else 'stand'
+            value['boot_pose_editable'] = self.phase in ('stopped', 'error') and not self.alive()
             return value
+
+    def maintenance_blocks_mode(self):
+        if not self.policy_feedback:
+            return False
+        feedback = self.policy_feedback[1]
+        return _as_int(feedback.get('maintenance_phase')) != 0 or _as_int(feedback.get('low_torque')) != 0
 
     def stationary(self, t):
         return bool(self.input_mode == 'planner' and not self.mode_pending and self.phase == 'active' and self.robot.safe(t) and t.get('upright') and
@@ -202,6 +266,8 @@ class Lifecycle(Gateway):
                 if action in ('select_pose', 'select_planner', 'select_infer'):
                     self.select_mode('pose' if action == 'select_pose' else 'infer' if action == 'select_infer' else 'planner', x)
                 elif action == 'start_infer':
+                    if self.maintenance_blocks_mode():
+                        raise ValueError('低扭或蹲姿期间不能执行推理')
                     if self.phase != 'active' or self.input_mode != 'infer' or self.mode_pending or not self.alive():
                         raise ValueError('请先进入 Infer 并等待切换完成')
                     if self.token_hz < 20:
@@ -232,6 +298,21 @@ class Lifecycle(Gateway):
                     self.validate_fresh(x)
                     if not self.robot.safe(self.telemetry()):
                         raise ValueError('检查期间反馈过期')
+                    if self.physical and hasattr(self.backend, 'stand_boot_block'):
+                        # The odometry read takes longer than the feedback freshness
+                        # window. Release the lock so new samples can arrive, then
+                        # admit the launch only with feedback newer than that read.
+                        self.lock.release()
+                        try:
+                            reason = self.backend.stand_boot_block()
+                        finally:
+                            self.lock.acquire()
+                        if reason:
+                            raise ValueError(reason)
+                        if self.phase not in ('stopped', 'error') or self.alive():
+                            raise ValueError('请先急停再重新准备')
+                        if not self.robot.safe(self.telemetry()):
+                            raise ValueError('检查期间反馈过期')
                     self.lease = PlannerLease(self.lease.default_speed, max_speed=self.backend.max_speed)
                     self.failure = ''
                     self.mode_error = ''
@@ -249,6 +330,25 @@ class Lifecycle(Gateway):
                     self.phase = 'starting_policy'
                     self.phase_deadline = now+self.backend.handoff_timeout
                     self.start_pending = True
+                elif action == 'set_boot_pose':
+                    if self.alive() or self.phase not in ('stopped', 'error'):
+                        raise ValueError('控制器运行中不能更改启动姿态')
+                    pose = x.get('boot_pose')
+                    if not hasattr(self.backend, 'write_boot_pose'):
+                        raise ValueError('当前控制器没有启动姿态')
+                    self.backend.write_boot_pose(pose)
+                elif action == 'maintenance':
+                    if self.phase != 'active' or not self.alive():
+                        raise ValueError('请先启动控制器')
+                    try:
+                        action_id = int(x.get('maintenance_action'))
+                    except (TypeError, ValueError):
+                        raise ValueError('未知维护动作')
+                    if action_id not in MAINTENANCE_ACTIONS:
+                        raise ValueError('未知维护动作')
+                    self.maintenance_seq += 1
+                    low = 1 if action_id == 1 else 0
+                    self.maintenance_burst = (self.maintenance_seq, low, action_id, 5)
                 else:
                     raise ValueError('未知操作')
             else:
@@ -271,6 +371,8 @@ class Lifecycle(Gateway):
     def select_mode(self,mode,x):
         if mode not in self.backend.capabilities:
             raise ValueError('控制器不支持此模式：'+mode)
+        if mode in ('pose', 'infer') and self.maintenance_blocks_mode():
+            raise ValueError('请先退出低扭或蹲姿，再切换模式')
         if self.phase!='active' or not self.alive() or not self.robot.safe(self.telemetry()):
             raise ValueError('请先启动控制器并保持反馈有效')
         if self.mode_pending:raise ValueError('模式正在切换，请等待控制器确认')

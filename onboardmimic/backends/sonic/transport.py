@@ -84,6 +84,14 @@ class Transport:
                         pub.send(build_planner_message(
                             packet['mode'],packet['movement_direction'],packet['facing_direction'],speed=packet['speed'],
                             **{k:packet[k] for k in ('height','upper_body_position','upper_body_velocity') if k in packet}))
+                    burst = getattr(self.gateway, 'maintenance_burst', None)
+                    if burst:
+                        seq, low, action, left = burst
+                        planner = getattr(self.gateway, 'input_mode', 'planner') != 'pose'
+                        pub.send(build_command_message(
+                            False, False, planner, low_torque=low,
+                            maintenance_action=action, maintenance_seq=seq))
+                        self.gateway.maintenance_burst = None if left <= 1 else (seq, low, action, left - 1)
                 self.last_tick = time.monotonic()
                 self.stage = 'cadence_wait'
                 wait_event(self.stop, max(0, .02-(self.last_tick-begin)))

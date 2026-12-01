@@ -1,0 +1,12 @@
+# Hardware-order joint targets in radians.
+# low_torque_stand_q is default_angles plus the heel-loading offsets in
+# sonic_low_torque_idle.yaml. Arms stay at default_angles.
+# squat_q is the last fold frame of maintenance_fold.csv.
+# Elbow folds to its mechanical stop. Shoulder yaw rotates the upper arm so the
+# bent forearm, and the palm, point backward. Left yaw is positive, right yaw
+# is the opposite sign. Flip squat_shoulder_yaw_rad if the palms face forward.
+# Wrists stay on the recorded trajectory.
+squat_elbow_rad: 2.01
+squat_shoulder_yaw_rad: -1.57
+squat_q: [-2.517024273, 0.1302230751, -0.01340675364, 2.867586805, -0.7293391665, 0.2497600828, -2.517908786, -0.1179298422, -0.005483145444, 2.867680636, -0.8604938767, -0.249760083, -0.005100237155, -0.01193921923, 0.4931178378, 0.05, 0.9, 0, 1.42, 0, 0, 0, 0.05, -0.9, 0, 1.42, 0, 0, 0]
+low_torque_stand_q: [-0.312, 0, 0, 0.789, -0.123, 0.06, -0.312, 0, 0, 0.789, -0.123, -0.06, 0, 0, -0.08, 0.2, 0.2, 0, 0.6, 0, 0, 0, 0.2, -0.2, 0, 0.6, 0, 0, 0]

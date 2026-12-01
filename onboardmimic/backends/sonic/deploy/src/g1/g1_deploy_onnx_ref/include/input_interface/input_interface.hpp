@@ -162,6 +162,13 @@ public:
 
     /// Latest optional infer-freeze level. While set the decoder keeps running on the last token.
     virtual bool InferFreezeRequested() const { return false; }
+
+    /// One new maintenance command, consumed once. False when no new sequence arrived.
+    virtual bool TakeMaintenanceCommand(int& low_torque, int& action) {
+      (void)low_torque;
+      (void)action;
+      return false;
+    }
     
     /**
      * @brief Retrieve the latest external token-state vector (if any).

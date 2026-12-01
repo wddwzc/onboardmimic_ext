@@ -210,7 +210,16 @@
  "踝": "Ankle",
  "肩": "Shoulder",
  "肘": "Elbow",
- "腕": "Wrist"
+ "腕": "Wrist",
+ "维护姿态": "Maintenance pose",
+ "启动姿态": "Boot pose",
+ "站姿": "Stand",
+ "蹲姿": "Squat",
+ "低扭站立": "Low-torque stand",
+ "站起": "Stand up",
+ "放松": "Relax",
+ "站姿启动会检查骨盆高度。蹲姿启动完成后直接保持蹲姿。": "Standing boot checks pelvis height. Squat boot holds the squat when the ramp finishes.",
+ "放松会在 2 秒内把刚度降到 0，需要外部支撑。确认放松？": "Relax drives stiffness to zero over 2 seconds and needs external support. Relax now?"
 };
  const keys=Object.keys(messages).sort((a,b)=>b.length-a.length);
  const language='zh-CN';

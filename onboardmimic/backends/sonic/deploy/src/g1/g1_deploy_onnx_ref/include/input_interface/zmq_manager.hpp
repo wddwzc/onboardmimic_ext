@@ -261,6 +261,13 @@ class ZMQManager : public InputInterface {
             infer_freeze_requested_.store(
                 latest_command_.infer_freeze, std::memory_order_release);
           }
+          if (latest_command_.has_maintenance_seq &&
+              latest_command_.maintenance_seq != applied_maintenance_seq_) {
+            applied_maintenance_seq_ = latest_command_.maintenance_seq;
+            maintenance_low_torque_.store(latest_command_.low_torque, std::memory_order_release);
+            maintenance_action_.store(latest_command_.maintenance_action, std::memory_order_release);
+            maintenance_pending_.store(true, std::memory_order_release);
+          }
 
           // Handle mode switching
           ManagedMode new_mode = latest_command_.planner ? ManagedMode::PLANNER : ManagedMode::STREAMED_MOTION;
@@ -444,6 +451,13 @@ class ZMQManager : public InputInterface {
 
     bool InferFreezeRequested() const override {
       return infer_freeze_requested_.load(std::memory_order_acquire);
+    }
+
+    bool TakeMaintenanceCommand(int& low_torque, int& action) override {
+      if (!maintenance_pending_.exchange(false, std::memory_order_acq_rel)) return false;
+      low_torque = maintenance_low_torque_.load(std::memory_order_acquire);
+      action = maintenance_action_.load(std::memory_order_acquire);
+      return true;
     }
 
     std::pair<bool, std::array<double, 9>> GetVR3PointPosition() const override {
@@ -721,6 +735,7 @@ class ZMQManager : public InputInterface {
       int start_idx = -1, stop_idx = -1, planner_idx = -1;
       int reset_stream_protocol_idx = -1;
       int infer_idx = -1, infer_execute_idx = -1, infer_freeze_idx = -1;
+      int low_torque_idx = -1, maintenance_action_idx = -1, maintenance_seq_idx = -1;
       for (size_t i = 0; i < hdr.fields.size(); ++i) {
         if (hdr.fields[i].name == "start") start_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "stop") stop_idx = static_cast<int>(i);
@@ -731,6 +746,9 @@ class ZMQManager : public InputInterface {
         else if (hdr.fields[i].name == "infer") infer_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "infer_execute") infer_execute_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "infer_freeze") infer_freeze_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "low_torque") low_torque_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "maintenance_action") maintenance_action_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "maintenance_seq") maintenance_seq_idx = static_cast<int>(i);
       }
       
       if (start_idx < 0 || stop_idx < 0 || planner_idx < 0) {
@@ -838,6 +856,43 @@ class ZMQManager : public InputInterface {
       decode_level(infer_idx, cmd.has_infer, cmd.infer);
       decode_level(infer_execute_idx, cmd.has_infer_execute, cmd.infer_execute);
       decode_level(infer_freeze_idx, cmd.has_infer_freeze, cmd.infer_freeze);
+      auto decode_count = [&](int index, bool& present, int& value) {
+        if (index < 0) return;
+        const auto& count_buf = bufs[index];
+        const auto& count_field = hdr.fields[index];
+        if (count_field.dtype == "bool" || count_field.dtype == "u8") {
+          uint8_t raw = 0;
+          if (count_buf.size < sizeof(uint8_t)) return;
+          std::memcpy(&raw, count_buf.data, sizeof(uint8_t));
+          present = true;
+          value = static_cast<int>(raw);
+        } else if (count_field.dtype == "i32" || count_field.dtype == "u32") {
+          uint32_t raw = 0;
+          if (count_buf.size < sizeof(uint32_t)) return;
+          std::memcpy(&raw, count_buf.data, sizeof(uint32_t));
+          if (needs_swap) raw = byte_swap(raw);
+          present = true;
+          value = static_cast<int>(raw);
+        }
+      };
+      int low_torque_value = 0;
+      int action_value = 0;
+      decode_count(low_torque_idx, cmd.has_low_torque, low_torque_value);
+      decode_count(maintenance_action_idx, cmd.has_maintenance_action, action_value);
+      cmd.low_torque = low_torque_value;
+      cmd.maintenance_action = action_value;
+      if (maintenance_seq_idx >= 0) {
+        const auto& seq_buf = bufs[maintenance_seq_idx];
+        uint32_t raw = 0;
+        if (seq_buf.size >= sizeof(uint32_t)) {
+          std::memcpy(&raw, seq_buf.data, sizeof(uint32_t));
+          if (needs_swap) raw = byte_swap(raw);
+          if (raw != 0) {
+            cmd.has_maintenance_seq = true;
+            cmd.maintenance_seq = raw;
+          }
+        }
+      }
       
       // Update buffer with OR logic to accumulate start/stop signals
       std::lock_guard<std::mutex> lock(command_mutex_);
@@ -850,6 +905,12 @@ class ZMQManager : public InputInterface {
         latest_command_.has_infer = false;
         latest_command_.has_infer_execute = false;
         latest_command_.has_infer_freeze = false;
+        latest_command_.has_maintenance_seq = false;
+        latest_command_.maintenance_seq = 0;
+        latest_command_.has_low_torque = false;
+        latest_command_.low_torque = 0;
+        latest_command_.has_maintenance_action = false;
+        latest_command_.maintenance_action = 0;
       }
       
       // Accumulate start/stop with OR logic
@@ -869,6 +930,18 @@ class ZMQManager : public InputInterface {
       if (cmd.has_infer_freeze) {
         latest_command_.has_infer_freeze = true;
         latest_command_.infer_freeze = cmd.infer_freeze;
+      }
+      if (cmd.has_maintenance_seq) {
+        latest_command_.has_maintenance_seq = true;
+        latest_command_.maintenance_seq = cmd.maintenance_seq;
+      }
+      if (cmd.has_low_torque) {
+        latest_command_.has_low_torque = true;
+        latest_command_.low_torque = cmd.low_torque;
+      }
+      if (cmd.has_maintenance_action) {
+        latest_command_.has_maintenance_action = true;
+        latest_command_.maintenance_action = cmd.maintenance_action;
       }
       latest_command_.valid = true;
       
@@ -1352,6 +1425,10 @@ class ZMQManager : public InputInterface {
     std::atomic<bool> infer_requested_{false};
     std::atomic<bool> infer_execute_requested_{false};
     std::atomic<bool> infer_freeze_requested_{false};
+    std::atomic<bool> maintenance_pending_{false};
+    std::atomic<int> maintenance_low_torque_{0};
+    std::atomic<int> maintenance_action_{0};
+    uint32_t applied_maintenance_seq_ = 0;
     
     std::mutex command_mutex_;          ///< Guards access to latest_command_.
     CommandMessage latest_command_;     ///< Most recent (or accumulated) command message.

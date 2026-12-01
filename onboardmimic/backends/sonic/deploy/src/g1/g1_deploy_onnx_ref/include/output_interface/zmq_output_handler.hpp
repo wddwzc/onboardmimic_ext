@@ -111,11 +111,13 @@
 #include <vector>
 #include <variant>
 #include <stdexcept>
+#include <functional>
 #include <zmq.hpp>
 #include <msgpack.hpp>
 
 #include "output_interface.hpp"
 #include "../policy_parameters.hpp"  // For isaaclab_to_mujoco, default_angles, g1_action_scale
+#include "../low_torque_idle.hpp"
 #include "../robot_parameters.hpp"   // For HeadingState
 #include "../utils.hpp"              // For DataBuffer
 
@@ -155,6 +157,19 @@ public:
         }
         
         type_ = OutputType::ZMQ;
+    }
+
+    struct MaintenanceStatus {
+        int phase = 0;
+        std::string reason;
+    };
+
+    void SetLowTorqueStatus(std::function<LowTorqueStatus()> provider) {
+        low_torque_status_ = std::move(provider);
+    }
+
+    void SetMaintenanceStatus(std::function<MaintenanceStatus()> provider) {
+        maintenance_status_ = std::move(provider);
     }
 
     /**
@@ -247,6 +262,8 @@ private:
     static constexpr double CONFIG_REPUBLISH_INTERVAL_SEC = 2.0;
     msgpack::sbuffer config_sbuf_cache_;  ///< Serialised config (populated on first publish_config()).
     std::chrono::steady_clock::time_point config_last_publish_time_;
+    std::function<LowTorqueStatus()> low_torque_status_;
+    std::function<MaintenanceStatus()> maintenance_status_;
 
     /// Non-blocking send of [topic][msgpack payload] over the PUB socket.
     void send_zmq_message(const std::string& topic, const msgpack::sbuffer& sbuf) {
@@ -286,11 +303,12 @@ private:
             has_heading_state = true;
         }
 
-        // State-logger fields: 74 base + 2 optional heading. `last_action`
-        // preserves the pre-inference logger semantics; `policy_action` is the
-        // action produced from this tick's measured state.
+        // State-logger fields: 79 base + 2 optional heading. The last five are
+        // low-torque and maintenance status. `last_action` preserves the
+        // pre-inference logger semantics; `policy_action` is the action
+        // produced from this tick's measured state.
         // Visualisation fields: output_data_map_.size() (typically 11)
-        int num_state_fields = has_heading_state ? 76 : 74;
+        int num_state_fields = has_heading_state ? 81 : 79;
         int num_viz_fields = static_cast<int>(output_data_map_.size());
         pk.pack_map(num_state_fields + num_viz_fields);
 
@@ -448,6 +466,21 @@ private:
 
         pk.pack("infer_reject_target");
         pk.pack(state.infer_reject_target);
+
+        LowTorqueStatus low_torque;
+        if (low_torque_status_) low_torque = low_torque_status_();
+        pk.pack("low_torque");
+        pk.pack(low_torque.phase);
+        pk.pack("low_torque_ready");
+        pk.pack(low_torque.ready);
+        pk.pack("low_torque_reason");
+        pk.pack(low_torque.reason);
+        MaintenanceStatus maintenance;
+        if (maintenance_status_) maintenance = maintenance_status_();
+        pk.pack("maintenance_phase");
+        pk.pack(maintenance.phase);
+        pk.pack("maintenance_reason");
+        pk.pack(maintenance.reason);
 
         // Motor temperature: hardware order, 2 values per motor (winding, driver)
         pk.pack("motor_temperature");
