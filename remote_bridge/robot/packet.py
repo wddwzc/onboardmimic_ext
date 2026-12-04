@@ -47,6 +47,7 @@ _IMU_GO_SIZE = struct.calcsize(_IMU_GO_FMT)  # 53
 _PRESS_FMT = "<12f12f"
 _PRESS_SIZE = struct.calcsize(_PRESS_FMT)  # 96
 _ZERO_MOTOR = b"\x00" * _MOTOR_SIZE
+_WUJI_STRUCT = struct.Struct("<HQ" + "3f" * WUJI_JOINTS)
 
 
 def _floats(values, count: int) -> List[float]:
@@ -395,10 +396,10 @@ def pack_wuji_state(msg) -> bytes:
     position = _floats(msg.position, WUJI_JOINTS)
     velocity = _floats(msg.velocity, WUJI_JOINTS)
     effort = _floats(msg.effort, WUJI_JOINTS)
-    body = struct.pack("<HQ", WUJI_JOINTS, int(msg.timestamp_us) & 0xFFFFFFFFFFFFFFFF)
-    for index in range(WUJI_JOINTS):
-        body += struct.pack("<3f", position[index], velocity[index], effort[index])
-    return body
+    joints = [value for triple in zip(position, velocity, effort) for value in triple]
+    return _WUJI_STRUCT.pack(
+        WUJI_JOINTS, int(msg.timestamp_us) & 0xFFFFFFFFFFFFFFFF, *joints
+    )
 
 
 def unpack_wuji_state(data: bytes, offset: int = 0) -> Tuple[WujiHandState, int]:

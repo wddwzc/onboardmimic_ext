@@ -12,6 +12,7 @@
     "state_port": 5560,
     "cmd_port": 5561,
     "udp_port": 5562,
+    "lowstate_udp_port": 5563,
     "enable_wuji": true,
     "wuji_cmd_port": 5573
   },
